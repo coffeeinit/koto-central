@@ -1,0 +1,508 @@
+{
+  "codes": {},
+  "users": {
+    "jana@example.com": {
+      "user": "jana@example.com",
+      "full_name": "Jana",
+      "user_image": null,
+      "email": "jana@example.com"
+    },
+    "ops@example.com": {
+      "user": "ops@example.com",
+      "full_name": "Ops",
+      "user_image": null,
+      "email": "ops@example.com"
+    },
+    "admi@admin.com": {
+      "user": "admi@admin.com",
+      "full_name": "Admi",
+      "user_image": null,
+      "email": "admi@admin.com"
+    },
+    "a@a.com": {
+      "user": "a@a.com",
+      "full_name": "A",
+      "user_image": null,
+      "email": "a@a.com"
+    },
+    "koto-operator": {
+      "user": "koto-operator",
+      "full_name": "Koto Operator",
+      "user_image": null,
+      "email": ""
+    }
+  },
+  "team": {
+    "name": "acme-labs",
+    "label": "Acme Labs",
+    "logo": null,
+    "owner": "jana@example.com",
+    "role": "Owner",
+    "members": 2,
+    "created": "2026-10-01",
+    "onboarding": [],
+    "status": "Active"
+  },
+  "members": [
+    {
+      "user": "jana@example.com",
+      "full_name": "Jana",
+      "user_image": null,
+      "roles": [
+        {
+          "role": "Owner",
+          "resource_type": "*",
+          "resource_name": null
+        }
+      ],
+      "status": "Active",
+      "is_owner": true
+    },
+    {
+      "user": "niko@example.com",
+      "full_name": "Niko",
+      "user_image": null,
+      "roles": [
+        {
+          "role": "Operator",
+          "resource_type": "*",
+          "resource_name": null
+        }
+      ],
+      "status": "Active",
+      "is_owner": false
+    }
+  ],
+  "sshKeys": [
+    {
+      "name": "ssh-001",
+      "title": "jana-macbook-ed25519",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKotoCentralKeyJana01 jana@example.com",
+      "fingerprint": "SHA256:9xK2mPzR8wQ3nV7vB1tL6dH4sF0cJ5eY2",
+      "last_sync_error": null
+    }
+  ],
+  "firewallRulesets": [
+    {
+      "name": "rs-web-server",
+      "title": "Web server",
+      "rules": {
+        "inbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "fdaa::/16"
+            ]
+          },
+          {
+            "protocol": "icmp",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "22",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "443",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ],
+        "outbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ]
+      },
+      "last_sync_error": null
+    }
+  ],
+  "wireguardDevices": [
+    {
+      "name": "wg-001",
+      "title": "jana-laptop",
+      "region": "mumbai",
+      "status": "Active",
+      "added_by": "jana@example.com",
+      "added_by_name": "Jana",
+      "public_key": "xT7kL9pQ2vB4nM8rW1zC6yH3sF5dJ0gA9eU2iO4mK8Q=",
+      "address": "fdac:100::2/128",
+      "allowed_ips": "fdaa::/16\nfdac::/16",
+      "endpoint": "203.0.113.1:51820",
+      "gateway_public_key": "kotoGatewayPubKeyMumbai001234567890abcdef=",
+      "creation": "2026-10-15 12:00:00",
+      "can_delete": true
+    }
+  ],
+  "servers": [
+    {
+      "name": "vm-001",
+      "resource_id": "vm-001",
+      "atlas_vm_id": "koto-vm-001",
+      "title": "app-blr-01",
+      "team": "acme-labs",
+      "region": "mumbai",
+      "status": "Running",
+      "sleep_state": "",
+      "plan": "plan-standard",
+      "plan_title": "Standard",
+      "plan_rate": 18,
+      "plan_currency": "USD",
+      "plan_billing_cycle": "Monthly",
+      "frappe_version": null,
+      "vcpus": 2,
+      "memory_megabytes": 4096,
+      "disk_gigabytes": 40,
+      "ipv6_address": "fdaa:0:1::10",
+      "public_ipv4": "203.0.113.10",
+      "public_ipv6": "2001:db8:1::10",
+      "image_offering": "ubuntu",
+      "image_title": "Ubuntu 24.04 LTS",
+      "image_description": "Ubuntu 24.04 LTS · x86_64 · Koto Firecracker v1.19.0-dev",
+      "gateway_url": null,
+      "state_observed_at": "2026-12-17 14:35:17",
+      "creation": "2026-10-12 09:14:00",
+      "created_by": "jana@example.com",
+      "created_by_name": "Jana",
+      "has_public_ipv6": 1,
+      "is_firewall_enabled": 1,
+      "is_termination_protected": 0,
+      "has_ipv4_internet": 1,
+      "has_wireguard_access": 1,
+      "sleep_after_idle_seconds": 0,
+      "is_idle_sleep_available": true,
+      "kernel_id": "vmlinux-6.6.58",
+      "firewall_rules": {
+        "inbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "fdaa::/16"
+            ]
+          },
+          {
+            "protocol": "icmp",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "22",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "443",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ],
+        "outbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ]
+      },
+      "firewall_rulesets": [
+        "rs-web-server"
+      ],
+      "ssh_key_ids": [
+        "ssh-001"
+      ],
+      "automatic_snapshots": true
+    },
+    {
+      "name": "vm-002",
+      "resource_id": "vm-002",
+      "atlas_vm_id": "koto-vm-002",
+      "title": "db-blr-01",
+      "team": "acme-labs",
+      "region": "mumbai",
+      "status": "Running",
+      "sleep_state": "",
+      "plan": "plan-large",
+      "plan_title": "Large",
+      "plan_rate": 54,
+      "plan_currency": "USD",
+      "plan_billing_cycle": "Monthly",
+      "frappe_version": null,
+      "vcpus": 4,
+      "memory_megabytes": 16384,
+      "disk_gigabytes": 120,
+      "ipv6_address": "fdaa:0:1::11",
+      "public_ipv4": "203.0.113.11",
+      "public_ipv6": null,
+      "image_offering": "debian",
+      "image_title": "Debian 12 Bookworm",
+      "image_description": "Debian 12 Bookworm · x86_64 · Koto Firecracker v1.19.0-dev",
+      "gateway_url": null,
+      "state_observed_at": "2026-12-17 14:35:17",
+      "creation": "2026-10-14 11:02:00",
+      "created_by": "jana@example.com",
+      "created_by_name": "Jana",
+      "has_public_ipv6": 0,
+      "is_firewall_enabled": 1,
+      "is_termination_protected": 1,
+      "has_ipv4_internet": 0,
+      "has_wireguard_access": 1,
+      "sleep_after_idle_seconds": 0,
+      "is_idle_sleep_available": true,
+      "kernel_id": "vmlinux-6.6.58",
+      "firewall_rules": {
+        "inbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "fdaa::/16"
+            ]
+          },
+          {
+            "protocol": "icmp",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "22",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "443",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ],
+        "outbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ]
+      },
+      "firewall_rulesets": [],
+      "ssh_key_ids": [
+        "ssh-001"
+      ],
+      "automatic_snapshots": true
+    },
+    {
+      "name": "vm-003",
+      "resource_id": "vm-003",
+      "atlas_vm_id": "koto-vm-003",
+      "title": "worker-fra-01",
+      "team": "acme-labs",
+      "region": "frankfurt",
+      "status": "Stopped",
+      "sleep_state": "",
+      "plan": "plan-small",
+      "plan_title": "Small",
+      "plan_rate": 9,
+      "plan_currency": "USD",
+      "plan_billing_cycle": "Monthly",
+      "frappe_version": null,
+      "vcpus": 2,
+      "memory_megabytes": 2048,
+      "disk_gigabytes": 20,
+      "ipv6_address": "fdaa:0:2::14",
+      "public_ipv4": null,
+      "public_ipv6": null,
+      "image_offering": "alpine",
+      "image_title": "Alpine Linux 3.20 + koto-init",
+      "image_description": "Alpine Linux 3.20 · x86_64 · Koto Firecracker v1.19.0-dev",
+      "gateway_url": null,
+      "state_observed_at": "2026-12-17 14:35:17",
+      "creation": "2026-11-28 16:40:00",
+      "created_by": "niko@example.com",
+      "created_by_name": "Niko",
+      "has_public_ipv6": 0,
+      "is_firewall_enabled": 1,
+      "is_termination_protected": 0,
+      "has_ipv4_internet": 1,
+      "has_wireguard_access": 0,
+      "sleep_after_idle_seconds": 1800,
+      "is_idle_sleep_available": true,
+      "kernel_id": "vmlinux-6.1.102",
+      "firewall_rules": {
+        "inbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "fdaa::/16"
+            ]
+          },
+          {
+            "protocol": "icmp",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "22",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          },
+          {
+            "protocol": "tcp",
+            "ports": "443",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ],
+        "outbound": [
+          {
+            "protocol": "any",
+            "ports": "",
+            "cidrs": [
+              "0.0.0.0/0",
+              "::/0"
+            ]
+          }
+        ]
+      },
+      "firewall_rulesets": [
+        "rs-web-server"
+      ],
+      "ssh_key_ids": [
+        "ssh-001"
+      ],
+      "automatic_snapshots": false
+    }
+  ],
+  "snapshots": [
+    {
+      "name": "snap-001",
+      "title": "app-blr-01-pre-deploy",
+      "server": "vm-001",
+      "server_title": "app-blr-01",
+      "region": "mumbai",
+      "snapshot_type": "Manual",
+      "status": "Available",
+      "size_mib": 1420,
+      "size_gib": 1.4,
+      "creation": "2026-12-10 04:15:00",
+      "expires_at": null,
+      "is_free": true,
+      "is_billed": false,
+      "monthly_cost": null,
+      "is_restorable": true,
+      "image_offering": "ubuntu",
+      "atlas_image_id": "img-ubuntu-24.04-x86_64",
+      "error_detail": null,
+      "keep": true
+    }
+  ],
+  "activity": [
+    {
+      "id": "act-1",
+      "event": "server.created",
+      "category": "action",
+      "occurred_at": "2026-10-12 09:14:00",
+      "actor": {
+        "label": "Jana",
+        "kind": "user",
+        "image": null
+      },
+      "sentence": "{actor} created {resource}",
+      "initiator": null,
+      "resource": {
+        "type": "Server",
+        "name": "vm-001",
+        "label": "app-blr-01"
+      },
+      "status": "Succeeded",
+      "details": [
+        {
+          "label": "Region",
+          "from": null,
+          "to": "Mumbai"
+        },
+        {
+          "label": "Plan",
+          "from": null,
+          "to": "Standard (2 vCPU / 4 GB)"
+        }
+      ],
+      "error": null
+    },
+    {
+      "id": "act-2",
+      "event": "snapshot.created",
+      "category": "snapshot",
+      "occurred_at": "2026-12-10 04:15:00",
+      "actor": {
+        "label": "Jana",
+        "kind": "user",
+        "image": null
+      },
+      "sentence": "{actor} took a snapshot of {resource}",
+      "initiator": null,
+      "resource": {
+        "type": "Server",
+        "name": "vm-001",
+        "label": "app-blr-01"
+      },
+      "status": "Succeeded",
+      "details": [
+        {
+          "label": "Snapshot",
+          "from": null,
+          "to": "app-blr-01-pre-deploy"
+        }
+      ],
+      "error": null
+    }
+  ]
+}

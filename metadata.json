@@ -1,0 +1,6 @@
+{
+  "name": "Koto Central",
+  "description": "Central control plane and dashboard for Koto Firecracker microVMs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

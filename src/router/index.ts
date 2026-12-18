@@ -1,0 +1,305 @@
+import { nextTick } from 'vue'
+import { createRouter, createWebHistory } from 'vue-router'
+import { useAuth } from '@/composables/useAuth'
+import { useSession } from '@/composables/useSession'
+import { fetchBillingSetup } from '@/data/billingSetup'
+import { rememberFirstTouch } from '@/lib/attribution'
+import {
+	carriedQuery,
+	productOnboarding,
+	signInDestination,
+} from '@/lib/authRedirect'
+import { features } from '@/lib/features'
+import { __ } from '@/lib/translate'
+
+const routes = [
+	{
+		path: '/login',
+		name: 'Login',
+		component: () => import('@/pages/auth/LoginPage.vue'),
+		meta: { public: true },
+	},
+	{
+		path: '/signup',
+		redirect: '/login',
+	},
+	{
+		path: '/verify',
+		redirect: '/login',
+	},
+	{
+		// Emailed invitation link, open to guests and signed-in users.
+		path: '/join/:token',
+		name: 'JoinTeam',
+		component: () => import('@/pages/team/JoinTeamPage.vue'),
+		meta: { public: true, allowSignedIn: true },
+	},
+	{
+		path: '/onboarding/site',
+		name: 'OnboardingSite',
+		component: () => import('@/pages/onboarding/SiteNamePage.vue'),
+	},
+	{
+		// No name in the path: the site's address follows from a machine that does not
+		// exist yet, so the wait asks about the team instead.
+		path: '/onboarding/provisioning',
+		name: 'OnboardingProvisioning',
+		component: () => import('@/pages/onboarding/SiteReadyPage.vue'),
+	},
+	{
+		path: '/github/connect/:attempt?',
+		name: 'ConnectGitHub',
+		component: () => import('@/pages/github/ConnectGitHubPage.vue'),
+	},
+	// authenticated routes -> AppShell
+	{
+		path: '/',
+		component: () => import('@/layouts/AppShell.vue'),
+		children: [
+			{ path: '', redirect: '/servers' },
+			{
+				path: 'home',
+				name: 'Home',
+				component: () => import('@/pages/home/HomePage.vue'),
+				meta: { title: 'Home' },
+			},
+			{
+				path: 'servers',
+				name: 'Servers',
+				component: () => import('@/pages/servers/ServersPage.vue'),
+				meta: { title: 'Virtual Machines' },
+			},
+			{
+				path: 'snapshots',
+				name: 'Snapshots',
+				component: () => import('@/pages/servers/SnapshotsPage.vue'),
+				meta: { title: 'Snapshots & Checkpoints' },
+			},
+			{ path: 'servers/snapshots', redirect: '/snapshots' },
+			{
+				path: 'images',
+				name: 'Images',
+				component: () => import('@/pages/koto/ImagesPage.vue'),
+				meta: { title: 'Images & Kernels' },
+			},
+			{
+				path: 'volumes',
+				name: 'Volumes',
+				component: () => import('@/pages/koto/VolumesPage.vue'),
+				meta: { title: 'Volumes' },
+			},
+			{
+				path: 'networks',
+				name: 'Networks',
+				component: () => import('@/pages/koto/NetworksPage.vue'),
+				meta: { title: 'Networking' },
+			},
+			{
+				path: 'presets',
+				name: 'Presets',
+				component: () => import('@/pages/koto/PresetsPage.vue'),
+				meta: { title: 'Presets & Apply' },
+			},
+			{
+				path: 'host',
+				name: 'Host',
+				component: () => import('@/pages/koto/HostSystemPage.vue'),
+				meta: { title: 'Host & System' },
+			},
+			{
+				path: 'link',
+				name: 'CentralLink',
+				component: () => import('@/pages/koto/CentralLinkPage.vue'),
+				meta: { title: 'Central & CLI Link' },
+			},
+			{
+				path: 'servers/new',
+				name: 'NewServer',
+				component: () => import('@/pages/servers/NewServerPage.vue'),
+				meta: { title: 'New VM' },
+			},
+			{
+				path: 'servers/:id/:tab(firecracker|storage|networking|access|snapshots|activity|settings)?',
+				name: 'Server',
+				component: () => import('@/pages/servers/ServerPage.vue'),
+				meta: { title: 'Virtual Machines' },
+			},
+			{
+				path: 'llm',
+				redirect: '/servers',
+			},
+			{
+				path: 'object-storage',
+				redirect: '/volumes',
+			},
+			{
+				path: 'object-storage/:name',
+				redirect: '/volumes',
+			},
+			{
+				path: 'billing',
+				name: 'Billing',
+				component: () => import('@/pages/billing/BillingOverviewPage.vue'),
+				meta: { title: 'Billing' },
+			},
+			{
+				path: 'billing/subscriptions',
+				name: 'BillingSubscriptions',
+				component: () => import('@/pages/billing/BillingSubscriptionsPage.vue'),
+				meta: { title: 'Subscriptions' },
+			},
+			{
+				path: 'billing/invoices',
+				name: 'BillingInvoices',
+				component: () => import('@/pages/billing/BillingInvoicesPage.vue'),
+				meta: { title: 'Invoices' },
+			},
+			{
+				path: 'billing/payments',
+				name: 'BillingPayments',
+				component: () => import('@/pages/billing/BillingPaymentsPage.vue'),
+				meta: { title: 'Payments' },
+			},
+			{
+				path: 'affiliate',
+				name: 'Affiliate',
+				component: () => import('@/pages/affiliate/AffiliatePage.vue'),
+				meta: { title: __('Affiliate'), feature: 'affiliates' },
+			},
+			{
+				path: 'settings',
+				name: 'Settings',
+				component: () => import('@/pages/settings/SettingsPage.vue'),
+				meta: { title: 'Settings' },
+			},
+			// Mobile opens each settings tab as its own page — no dialog on a
+			// phone. Desktop reaches the same tabs through the settings dialog,
+			// but these routes stay valid there (deep links, browser Back).
+			{
+				path: 'settings/:tab',
+				name: 'SettingsTab',
+				component: () => import('@/pages/settings/SettingsDetailPage.vue'),
+				meta: { title: 'Settings' },
+			},
+			{ path: 'team', redirect: '/team/members' },
+			// Members + roles share one tabbed page. Settings fold into this surface
+			// (rename beside the title, transfer on member rows, delete in team menu).
+			// /team/roles and /team/settings stay as aliases.
+			{
+				path: 'team/members',
+				name: 'Members',
+				component: () => import('@/pages/team/AccessPage.vue'),
+				meta: { title: 'Team' },
+			},
+			{ path: 'team/roles', redirect: '/team/members' },
+			{ path: 'team/settings', redirect: '/team/members' },
+		],
+	},
+]
+
+export const router = createRouter({
+	history: createWebHistory('/dashboard/'),
+	routes,
+})
+
+// Route pairs that animate, keyed by the name their CSS selects on (see style.css).
+const ROUTE_TRANSITIONS: Record<string, string> = {
+	'Servers>Server': 'server-open',
+	'Server>Servers': 'server-open-back',
+	'Servers>NewServer': 'server-create',
+	'NewServer>Servers': 'server-create-back',
+	// A finished creation opens its server the same way the list does.
+	'NewServer>Server': 'server-open',
+	'OnboardingSite>OnboardingProvisioning': 'auth-step',
+}
+
+// The list layout of Servers has no map card to morph, so New server slides in as a
+// page instead. Its names must not start with "server-create", or the map rules match.
+const LIST_LAYOUT_TRANSITIONS: Record<string, string> = {
+	'server-create': 'server-list-create',
+	'server-create-back': 'server-list-create-back',
+}
+
+// Set when leaving Servers, so Cancel on New server reverses the way it came.
+let isFleetMapLayout = true
+
+function getRouteTransition(key: string): string | undefined {
+	if (key === 'Servers>NewServer')
+		isFleetMapLayout = Boolean(document.querySelector('.vt-server-map'))
+
+	const transition = ROUTE_TRANSITIONS[key]
+	if (!transition || isFleetMapLayout) return transition
+	return LIST_LAYOUT_TRANSITIONS[transition] ?? transition
+}
+
+router.beforeResolve((to, from) => {
+	const transition = getRouteTransition(
+		`${String(from.name)}>${String(to.name)}`,
+	)
+	if (!document.startViewTransition || !transition) return
+
+	const root = document.documentElement
+	root.dataset.routeTransition = transition
+	return new Promise<void>((resolve) => {
+		const viewTransition = document.startViewTransition(
+			() =>
+				new Promise<void>((rendered) => {
+					const stop = router.afterEach(() => {
+						stop()
+						nextTick(rendered)
+					})
+
+					resolve()
+				}),
+		)
+		viewTransition.finished.finally(() => delete root.dataset.routeTransition)
+	})
+})
+
+router.beforeEach(async (to) => {
+	const { isGuest, ensureSessionHydrated } = useAuth()
+	await ensureSessionHydrated()
+	const productSignup = Boolean(carriedQuery(to.query).product)
+
+	if (to.meta.public) {
+		if (isGuest.value) rememberFirstTouch(to.query)
+		if (isGuest.value || to.meta.allowSignedIn) return true
+		// Logged in but on an auth page, such as browser-Back after verifying: go where sign-in would.
+		const onboarding = productOnboarding(to.query)
+		if (onboarding) return onboarding
+
+		const destination = signInDestination(to.query)
+		if (destination.startsWith('/dashboard/'))
+			return destination.slice('/dashboard'.length)
+		// Central's mailbox sign-in callback is a server route, not a console page.
+		window.location.replace(destination)
+		return false
+	}
+
+	if (isGuest.value) {
+		return {
+			path: '/login',
+			query: { 'redirect-to': `/dashboard${to.fullPath}` },
+		}
+	}
+
+	// A route behind a disabled feature flag doesn't exist for this session.
+	// `feature` may name one flag or several; any one off redirects away.
+	if (to.meta.feature) {
+		const required = Array.isArray(to.meta.feature)
+			? to.meta.feature
+			: [to.meta.feature]
+		if (required.some((flag) => !features[flag as keyof typeof features]))
+			return '/servers'
+	}
+
+	if (to.path.startsWith('/onboarding') && !productSignup) return '/servers'
+
+	// Warm the billing-profile completeness cache for the active team, non-blocking
+	// (mirrors the legacy guard): money-moving actions gate on it via
+	// useBillingSetup.requireSetup, but navigation stays open. Never redirects.
+	const { activeTeam } = useSession()
+	if (activeTeam.value) void fetchBillingSetup(activeTeam.value)
+
+	return true
+})
