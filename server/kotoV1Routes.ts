@@ -1,7 +1,11 @@
 import { type Express, type NextFunction, type Request, type Response } from 'express';
 import {
   getAuthorizedIdentity,
+  getAuthorizedScope,
+  getBearerSecret,
+  timingSafeStringEqual,
   isSafeHttpUrl,
+  isScopeAllowed,
   requireCookieOriginProtection,
 } from './kotoAuth.ts';
 import {
@@ -10,7 +14,64 @@ import {
   maskToken,
   v1Store,
 } from './kotoV1Store.ts';
-import { PLAN_CATALOG, SERVER_CAPABILITIES, store, TEAM_NAME, type StoredServer } from './store.ts';
+import { PLAN_CATALOG, REGIONS, SERVER_CAPABILITIES, store, TEAM_NAME, type StoredServer } from './store.ts';
+import {
+  emptyCapacity,
+  nodeStatusFromHeartbeat,
+  parseCapacity,
+  parseLabels,
+  pickNode,
+  validateNodeAddress,
+  type NodeCapacity,
+} from './nodes.ts';
+import {
+  commandGate,
+  matchesSelector,
+  parseProjectQuota,
+  quotaError,
+  reconcileGroup,
+  resolveMode,
+  type CommandRecord,
+  type EventRecord,
+  type ProjectRecord,
+  type VmGroupRecord,
+} from './cluster.ts';
+import {
+  agentSeenFresh,
+  applyCommandResult,
+  CommandWaiters,
+  consumeJoinToken,
+  createJoinToken,
+  hashToken,
+  JOIN_TOKEN_TTL_MS,
+  nodeTransport,
+  pruneJoinTokens,
+  takeQueuedCommands,
+  tokenMatchesHash,
+  AGENT_POLL_MAX_WAIT_MS,
+  HEARTBEAT_LEASE_SECONDS,
+  syncPolicy,
+} from './agent.ts';
+import { stateStore } from './stateStore.ts';
+import {
+  advanceImageBuild,
+  appendMetricSample,
+  appendNodeLogs,
+  CP_MAX_BYTES,
+  imageHistory,
+  imageManifest,
+  newImageBuild,
+  normalizeMetricSample,
+  normalizeNodeLogs,
+  parseComposeServices,
+  parseCpRequest,
+  searchImages,
+  statsFromSample,
+  vmStateMatches,
+  type ComposeProjectRecord,
+  type ConsoleSessionRecord,
+  type ImageBuildRecord,
+} from './deepen.ts';
 
 function nowStr(): string {
   return new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -84,33 +145,70 @@ function validateFirewallRule(ruleStr: string, networkSubnet?: string): { valid:
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction) {
-  if (!getAuthorizedIdentity(req)) {
+  const scope = getAuthorizedScope(req);
+  if (!scope || !getAuthorizedIdentity(req)) {
     res.status(401).json({ error: 'Authentication required (Koto URL + secret or Central bearer token).' });
+    return;
+  }
+  if (!isScopeAllowed(scope, req.method, req.path)) {
+    res.status(403).json({ error: `Token scope '${scope}' cannot do this work.` });
     return;
   }
   next();
 }
 
+// Pairing reads return previews only. A full token shows one time, in the
+// create or rotate response, and never in a list response.
+function publicToken<T extends { token: string }>(
+  record: T,
+): Omit<T, 'token' | 'token_hash'> {
+  const { token: _token, token_hash: _tokenHash, ...rest } = record as T & {
+    token_hash?: string;
+  };
+  return rest;
+}
+
+// The agent join route is the one v1 route with no Central credential:
+// the one-time join token in the body is the credential. Every other
+// route keeps the normal auth and origin checks.
+function isAgentJoinRequest(req: Request): boolean {
+  const path = req.path.startsWith('/api/koto/v1/')
+    ? req.path.slice('/api/koto/v1'.length)
+    : req.path;
+  return req.method.toUpperCase() === 'POST' && path === '/agent/join';
+}
+
 export function registerKotoV1Routes(app: Express) {
-  // Secure all /api/koto/v1/* endpoints (session + CSRF origin protection)
-  app.use('/api/koto/v1', requireAuth, requireCookieOriginProtection);
+  // Secure all /api/koto/v1/* endpoints (session + CSRF origin protection).
+  // POST /agent/join is exempt: its one-time join token is the credential,
+  // and the handler checks it before it creates anything.
+  app.use('/api/koto/v1', (req: Request, res: Response, next: NextFunction) => {
+    if (isAgentJoinRequest(req)) return next();
+    return requireAuth(req, res, () => requireCookieOriginProtection(req, res, next));
+  });
+
+  // Long-poll waiters for the agent command queue, keyed by node id.
+  const commandWaiters = new CommandWaiters();
+
+  function centralUrl(req: Request): string {
+    if (v1Store.state.central_url_override) return v1Store.state.central_url_override;
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+    const hostHeader =
+      (req.headers['x-forwarded-host'] as string) || req.get('host') || '127.0.0.1:3000';
+    return `${proto}://${hostHeader}`;
+  }
 
   // =========================================================================
   // 1. Bidirectional Pairing: Central URL + Central Tokens <-> Host URL + Token
   // =========================================================================
   app.get('/api/koto/v1/pairing', (req: Request, res: Response) => {
-    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-    const hostHeader = (req.headers['x-forwarded-host'] as string) || req.get('host') || '127.0.0.1:3000';
-    const detectedUrl = `${proto}://${hostHeader}`;
+    const detectedUrl = centralUrl(req);
     res.json({
       detected_central_url: detectedUrl,
       central_url: v1Store.state.central_url_override || detectedUrl,
       central_url_override: v1Store.state.central_url_override,
-      tokens: v1Store.state.central_tokens.map((t) => ({
-        ...t,
-        // token is returned for tokens managed by user so copy-once / active display works cleanly in pairing hub
-      })),
-      hosts: v1Store.state.linked_hosts,
+      tokens: v1Store.state.central_tokens.map(publicToken),
+      hosts: v1Store.state.linked_hosts.map(publicToken),
     });
   });
 
@@ -162,7 +260,7 @@ export function registerKotoV1Routes(app: Express) {
     const providedToken = String(req.body?.token || '').trim();
     const token = providedToken || generateOpaqueToken('koto_ht');
     const isLocal = ['127.0.0.1', 'localhost', '::1'].includes(check.parsed.hostname);
-    const transport: 'http' | 'https' | 'wireguard' = check.parsed.hostname.startsWith('fd')
+    const link = check.parsed.hostname.startsWith('fd')
       ? 'wireguard'
       : check.parsed.protocol === 'https:'
         ? 'https'
@@ -175,7 +273,9 @@ export function registerKotoV1Routes(app: Express) {
       token,
       token_preview: maskToken(token),
       mode: (isLocal ? 'local' : 'remote') as 'local' | 'remote',
-      transport,
+      transport: 'direct' as const,
+      link,
+      last_seen_at: null,
       status: 'Pending' as const,
       firecracker_version: 'v1.19.0-dev',
       kernel_version: '6.8.0-49-generic',
@@ -186,7 +286,7 @@ export function registerKotoV1Routes(app: Express) {
     };
     v1Store.state.linked_hosts.unshift(host);
     v1Store.save();
-    res.json(host);
+    res.json({ ...publicToken(host), token: host.token });
   });
 
   app.post('/api/koto/v1/pairing/hosts/:id/rotate-token', (req: Request, res: Response) => {
@@ -196,9 +296,10 @@ export function registerKotoV1Routes(app: Express) {
       return;
     }
     h.token = generateOpaqueToken('koto_ht');
+    h.token_hash = undefined;
     h.token_preview = maskToken(h.token);
     v1Store.save();
-    res.json(h);
+    res.json({ ...publicToken(h), token: h.token });
   });
 
   app.post('/api/koto/v1/pairing/hosts/:id/verify', async (req: Request, res: Response) => {
@@ -241,7 +342,7 @@ export function registerKotoV1Routes(app: Express) {
       }
     }
     v1Store.save();
-    res.json(h);
+    res.json(publicToken(h));
   });
 
   app.delete('/api/koto/v1/pairing/hosts/:id', (req: Request, res: Response) => {
@@ -249,6 +350,1687 @@ export function registerKotoV1Routes(app: Express) {
     v1Store.save();
     res.json({ ok: true });
   });
+
+
+  // =========================================================================
+  // 1b. Nodes (machines per region) and VMs (list only, many per node)
+  // =========================================================================
+  // A node is one linked koto host machine. A region can hold many nodes,
+  // and one node can hold many VMs, so VMs are a flat paginated list and
+  // nodes are grouped by region. VMs map to a node by node_id first, then
+  // by region, then to a synthetic region node until a host links.
+  function nodeSummaries() {
+    const servers = store.state.servers;
+    const hosts = v1Store.state.linked_hosts;
+    const regionMeta = new Map(REGIONS.map((r) => [r.name, r]));
+    const nodeIdFor = (server: StoredServer): string => {
+      if (server.node_id && hosts.some((h) => h.id === server.node_id)) return server.node_id;
+      const byRegion = hosts.find((h) => h.region && h.region === server.region);
+      return byRegion ? byRegion.id : `region:${server.region}`;
+    };
+    const blank = () => ({ vm_count: 0, running_count: 0, stopped_count: 0, vcpus: 0, memory_megabytes: 0, disk_gigabytes: 0 });
+    const totals = new Map<string, ReturnType<typeof blank>>();
+    for (const server of servers) {
+      const id = nodeIdFor(server);
+      const total = totals.get(id) ?? blank();
+      total.vm_count += 1;
+      if (server.status === 'Running') total.running_count += 1;
+      if (server.status === 'Stopped') total.stopped_count += 1;
+      total.vcpus += server.vcpus || 0;
+      total.memory_megabytes += server.memory_megabytes || 0;
+      total.disk_gigabytes += server.disk_gigabytes || 0;
+      totals.set(id, total);
+    }
+    const nodes = hosts.map((h) => {
+      const region = h.region || '';
+      const meta = regionMeta.get(region);
+      return {
+        id: h.id, name: h.name, url: h.url, mode: h.mode,
+        transport: nodeTransport(h.transport),
+        link: h.link ?? h.transport,
+        last_seen_at: h.last_seen_at ?? h.last_heartbeat_at ?? null,
+        status: nodeStatusFromHeartbeat(h.last_heartbeat_at, h.status), region,
+        ip: h.ip ?? '', port: h.port ?? null,
+        labels: h.labels ?? {},
+        capacity: h.capacity ?? emptyCapacity(),
+        last_heartbeat_at: h.last_heartbeat_at ?? null,
+        cordoned: Boolean(h.cordoned),
+        draining: Boolean(h.draining),
+        region_display_name: meta?.display_name ?? region,
+        country_code: meta?.country_code ?? null,
+        latitude: meta?.latitude ?? null, longitude: meta?.longitude ?? null,
+        arch: h.arch, kvm_available: h.kvm_available,
+        firecracker_version: h.firecracker_version, kernel_version: h.kernel_version,
+        last_sync_at: h.last_sync_at, last_check_error: h.last_check_error,
+        ...(totals.get(h.id) ?? blank()),
+      };
+    });
+    for (const [id, total] of totals) {
+      if (!id.startsWith('region:')) continue;
+      const region = id.slice('region:'.length);
+      const meta = regionMeta.get(region);
+      nodes.push({
+        id, name: meta?.display_name ?? region, url: '', mode: 'remote' as const,
+        transport: 'direct' as const, link: 'http', last_seen_at: null,
+        status: 'Pending' as const, region,
+        ip: '', port: null, labels: {}, capacity: emptyCapacity(), last_heartbeat_at: null, cordoned: false, draining: false,
+        region_display_name: meta?.display_name ?? region,
+        country_code: meta?.country_code ?? null,
+        latitude: meta?.latitude ?? null, longitude: meta?.longitude ?? null,
+        arch: '', kvm_available: false, firecracker_version: '', kernel_version: '',
+        last_sync_at: null, last_check_error: 'No linked host for this region yet',
+        ...total,
+      });
+    }
+    nodes.sort((a, b) => a.region.localeCompare(b.region) || a.name.localeCompare(b.name));
+    return { nodes, nodeIdFor };
+  }
+
+  app.get('/api/koto/v1/nodes', (req: Request, res: Response) => {
+    ensureSingleNode();
+    const selector = String(req.query.selector ?? '');
+    const { nodes: allNodes } = nodeSummaries();
+    const nodes = allNodes.filter((n) => matchesSelector(n.labels, selector));
+    const regions = [...new Set(nodes.map((n) => n.region).filter(Boolean))].map((region) => {
+      const inRegion = nodes.filter((n) => n.region === region);
+      return {
+        region,
+        display_name: inRegion[0]?.region_display_name ?? region,
+        country_code: inRegion[0]?.country_code ?? null,
+        latitude: inRegion[0]?.latitude ?? null,
+        longitude: inRegion[0]?.longitude ?? null,
+        node_count: inRegion.length,
+        vm_count: inRegion.reduce((sum, n) => sum + n.vm_count, 0),
+        running_count: inRegion.reduce((sum, n) => sum + n.running_count, 0),
+      };
+    });
+    res.json({ nodes, regions });
+  });
+
+  app.get('/api/koto/v1/vms', (req: Request, res: Response) => {
+    const { nodes, nodeIdFor } = nodeSummaries();
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    const q = String(req.query.q ?? '').toLowerCase();
+    const nodeFilter = String(req.query.node ?? '');
+    const regionFilter = String(req.query.region ?? '');
+    const statusFilter = String(req.query.status ?? '');
+    const selector = String(req.query.selector ?? '');
+    const projectFilter = String(req.query.project ?? '');
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 100) || 100));
+    const offset = Math.max(0, Number(req.query.offset ?? 0) || 0);
+    const all = store.state.servers
+      .map((server) => {
+        const nodeId = nodeIdFor(server);
+        const node = nodeById.get(nodeId);
+        return {
+          id: server.resource_id,
+          resource_id: server.resource_id, name: server.name, title: server.title,
+          status: server.status, region: server.region,
+          node_id: nodeId, node_name: node?.name ?? '',
+          vcpus: server.vcpus, memory_megabytes: server.memory_megabytes,
+          memory_mib: server.memory_megabytes,
+          disk_gigabytes: server.disk_gigabytes, disk_gb: server.disk_gigabytes,
+          public_ipv4: server.public_ipv4, ipv4: server.public_ipv4,
+          public_ipv6: server.public_ipv6, ipv6: server.public_ipv6,
+          ipv6_address: server.ipv6_address,
+          image_title: server.image_title, image_offering: server.image_offering,
+          creation: server.creation, state_observed_at: server.state_observed_at,
+          project: server.project ?? 'default', group_id: server.group_id ?? '',
+          labels: server.labels ?? {}, health: server.health ?? 'Unknown',
+        };
+      })
+      .filter((vm) =>
+        (!nodeFilter || vm.node_id === nodeFilter) &&
+        (!regionFilter || vm.region === regionFilter) &&
+        (!statusFilter || vm.status === statusFilter) &&
+        (!projectFilter || vm.project === projectFilter) &&
+        matchesSelector(vm.labels, selector) &&
+        (!q || `${vm.title} ${vm.name} ${vm.resource_id} ${vm.node_name} ${vm.region}`.toLowerCase().includes(q)))
+      .sort((a, b) => a.region.localeCompare(b.region) || a.node_name.localeCompare(b.node_name) || a.title.localeCompare(b.title));
+    res.json({ team: TEAM_NAME, vms: all.slice(offset, offset + limit), total: all.length, limit, offset });
+  });
+
+
+  // =========================================================================
+  // 1c. Node control plane: join by IP, heartbeat, VM sync, scheduler
+  // =========================================================================
+  // Central talks to the koto CLI daemon on each node. An operator adds a
+  // node by IP address. Central probes the daemon. The daemon can also
+  // push heartbeat and VM data with its node token.
+  type LinkedHost = (typeof v1Store.state.linked_hosts)[number];
+
+  function applyNodeStatus(host: LinkedHost, body: Record<string, unknown>) {
+    const capacity = parseCapacity(body);
+    if (capacity.cpu_cores || capacity.memory_total_mib || capacity.disk_total_gib) {
+      host.capacity = capacity;
+    }
+    if (body.labels !== undefined) host.labels = { ...(host.labels ?? {}), ...parseLabels(body.labels) };
+    if (typeof body.arch === 'string' && body.arch) host.arch = body.arch.slice(0, 32);
+    if (typeof body.firecracker_version === 'string' && body.firecracker_version) {
+      host.firecracker_version = body.firecracker_version.slice(0, 64);
+    }
+    if (typeof body.kernel_version === 'string' && body.kernel_version) {
+      host.kernel_version = body.kernel_version.slice(0, 64);
+    }
+    if (typeof body.kvm_available === 'boolean') host.kvm_available = body.kvm_available;
+    if (typeof body.region === 'string' && body.region && !host.region) {
+      host.region = body.region.slice(0, 64);
+    }
+  }
+
+  async function probeNode(host: LinkedHost): Promise<boolean> {
+    // Agent nodes dial out. Central cannot probe them; poll and
+    // heartbeat traffic sets their status instead.
+    if (nodeTransport(host.transport) === 'agent') return false;
+    const base = host.url.replace(/\/+$/, '');
+    if (!base || !isSafeHttpUrl(base).valid) return false;
+    const headers = host.token ? { Authorization: `Bearer ${host.token}` } : undefined;
+    const get = async (path: string) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1800);
+      try {
+        return await fetch(`${base}${path}`, { headers, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      const health = await get('/health');
+      if (!health.ok) throw new Error(`HTTP ${health.status} from ${base}/health`);
+      host.last_heartbeat_at = new Date().toISOString();
+      host.last_seen_at = host.last_heartbeat_at;
+      host.status = 'Connected';
+      host.last_check_error = null;
+      host.last_sync_at = nowStr();
+      try {
+        const status = await get('/api/node/status');
+        if (status.ok) {
+          const body = (await status.json().catch(() => ({}))) as Record<string, unknown>;
+          applyNodeStatus(host, body);
+        }
+      } catch {
+        // Health alone still proves the node is up.
+      }
+      v1Store.save();
+      return true;
+    } catch (error) {
+      host.last_check_error =
+        error instanceof Error ? error.message : `Could not connect to ${base}/health`;
+      host.status = nodeStatusFromHeartbeat(host.last_heartbeat_at, 'Unreachable');
+      v1Store.save();
+      return false;
+    }
+  }
+
+  // Periodic Central-side probe. Node heartbeat push also works, so a node
+  // behind NAT can still report in.
+  const probeMs = Number(process.env.KOTO_NODE_PROBE_MS ?? 30_000);
+  if (probeMs > 0) {
+    let probing = false;
+    const timer = setInterval(() => {
+      if (probing) return;
+      probing = true;
+      void Promise.all(v1Store.state.linked_hosts.map((host) => probeNode(host))).finally(() => {
+        probing = false;
+      });
+    }, probeMs);
+    timer.unref?.();
+  }
+
+  function requireNodeToken(req: Request, res: Response, host: LinkedHost): boolean {
+    if (getAuthorizedScope(req) === 'full') return true;
+    const bearer = getBearerSecret(req);
+    if (
+      bearer &&
+      ((host.token && timingSafeStringEqual(bearer, host.token)) ||
+        tokenMatchesHash(bearer, host.token_hash))
+    ) {
+      return true;
+    }
+    res.status(403).json({ error: 'Node token does not match this node.' });
+    return false;
+  }
+
+  // Resolve the node that owns a presented node token. Agent routes use
+  // this, so a token for one node cannot read or ack another node queue.
+  function nodeForBearer(req: Request): LinkedHost | null {
+    const bearer = getBearerSecret(req);
+    if (!bearer) return null;
+    return (
+      v1Store.state.linked_hosts.find(
+        (h) =>
+          (h.token && timingSafeStringEqual(bearer, h.token)) ||
+          tokenMatchesHash(bearer, h.token_hash),
+      ) ?? null
+    );
+  }
+
+  function touchNodeSeen(host: LinkedHost) {
+    host.last_seen_at = new Date().toISOString();
+    host.last_heartbeat_at = host.last_seen_at;
+    host.status = 'Connected';
+    host.last_check_error = null;
+  }
+
+  app.post('/api/koto/v1/nodes', async (req: Request, res: Response) => {
+    const name = String(req.body?.name ?? '').trim().slice(0, 80);
+    const region = String(req.body?.region ?? '').trim().slice(0, 64);
+    if (!name) return res.status(400).json({ error: 'Node name is required.' });
+    if (!region) return res.status(400).json({ error: 'Node region is required.' });
+    const address = validateNodeAddress(req.body?.ip ?? req.body?.host, req.body?.port);
+    if (!address.valid) return res.status(400).json({ error: address.error });
+    if (v1Store.state.linked_hosts.some((h) => h.ip === address.host && h.port === address.port)) {
+      return res.status(409).json({ error: 'A node with this IP address and port exists.' });
+    }
+    const providedToken = String(req.body?.token ?? '').trim();
+    const token = providedToken || generateOpaqueToken('koto_ht');
+    const isLocal = ['127.0.0.1', 'localhost', '::1'].includes(address.host);
+    const host: LinkedHost = {
+      id: `node-${Date.now().toString(36)}`,
+      name,
+      url: address.url,
+      ip: address.host,
+      port: address.port,
+      region,
+      labels: parseLabels(req.body?.labels),
+      capacity: emptyCapacity(),
+      last_heartbeat_at: null,
+      token,
+      token_preview: maskToken(token),
+      mode: isLocal ? 'local' : 'remote',
+      transport: 'direct',
+      link: address.host.startsWith('fd') ? 'wireguard' : 'http',
+      last_seen_at: null,
+      status: 'Pending',
+      firecracker_version: '',
+      kernel_version: '',
+      arch: '',
+      kvm_available: false,
+      last_sync_at: null,
+      last_check_error: null,
+    };
+    v1Store.state.linked_hosts.unshift(host);
+    v1Store.save();
+    const reachable = await probeNode(host);
+    const { nodes } = nodeSummaries();
+    const node = nodes.find((n) => n.id === host.id);
+    // The node token shows one time, only if Central generated it.
+    res.status(201).json({ node, reachable, ...(providedToken ? {} : { token }) });
+  });
+
+  app.post('/api/koto/v1/nodes/:id/heartbeat', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    if (!requireNodeToken(req, res, host)) return;
+    applyNodeStatus(host, (req.body ?? {}) as Record<string, unknown>);
+    ingestHeartbeatData(host, (req.body ?? {}) as Record<string, unknown>);
+    touchNodeSeen(host);
+    host.last_sync_at = nowStr();
+    v1Store.save();
+    const { nodes } = nodeSummaries();
+    res.json({
+      ok: true,
+      node: nodes.find((n) => n.id === host.id),
+      lease_expires_at: new Date(Date.now() + HEARTBEAT_LEASE_SECONDS * 1000).toISOString(),
+      sync: syncPolicy(),
+      revision: stateStore.revision(),
+    });
+  });
+
+  app.post('/api/koto/v1/nodes/:id/vms', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    if (!requireNodeToken(req, res, host)) return;
+    const incoming = Array.isArray(req.body?.vms) ? req.body.vms : null;
+    if (!incoming) return res.status(400).json({ error: 'Body must hold a vms list.' });
+    if (incoming.length > 5000) return res.status(400).json({ error: 'VM sync list is too large.' });
+    const region = host.region || 'unknown';
+    const seen = new Set<string>();
+    let created = 0;
+    let updated = 0;
+    for (const raw of incoming as Record<string, unknown>[]) {
+      const resourceId = String(raw.resource_id ?? raw.id ?? raw.name ?? '').trim().slice(0, 128);
+      if (!resourceId) continue;
+      seen.add(resourceId);
+      const statusRaw = String(raw.status ?? 'Stopped');
+      const status = (['Running', 'Stopped', 'Paused'].includes(statusRaw)
+        ? statusRaw
+        : 'Stopped') as StoredServer['status'];
+      const fields = {
+        title: String(raw.title ?? raw.name ?? resourceId).slice(0, 128),
+        name: String(raw.name ?? resourceId).slice(0, 128),
+        region: String(raw.region ?? region).slice(0, 64),
+        node_id: host.id,
+        status,
+        vcpus: Math.max(0, Number(raw.vcpus ?? 0) || 0),
+        memory_megabytes: Math.max(0, Number(raw.memory_megabytes ?? raw.memory_mib ?? 0) || 0),
+        disk_gigabytes: Math.max(0, Number(raw.disk_gigabytes ?? raw.disk_gb ?? 0) || 0),
+        public_ipv4: typeof raw.public_ipv4 === 'string' ? raw.public_ipv4 : typeof raw.ipv4 === 'string' ? raw.ipv4 : null,
+        public_ipv6: typeof raw.public_ipv6 === 'string' ? raw.public_ipv6 : typeof raw.ipv6 === 'string' ? raw.ipv6 : null,
+        image_title: String(raw.image_title ?? raw.image ?? '').slice(0, 128),
+        project: String(raw.project ?? 'default').slice(0, 64),
+        group_id: String(raw.group_id ?? '').slice(0, 64),
+        labels: parseLabels(raw.labels),
+        health: (['Healthy', 'Unhealthy', 'Unknown'].includes(String(raw.health))
+          ? String(raw.health)
+          : status === 'Running' ? 'Healthy' : 'Unknown') as StoredServer['health'],
+        state_observed_at: nowStr(),
+      };
+      const existing = store.state.servers.find((s) => s.resource_id === resourceId);
+      if (existing) {
+        Object.assign(existing, fields);
+        updated += 1;
+      } else {
+        store.state.servers.push({
+          resource_id: resourceId,
+          atlas_vm_id: '',
+          team: TEAM_NAME,
+          sleep_state: '',
+          plan: '',
+          plan_title: '',
+          plan_rate: 0,
+          plan_currency: 'USD',
+          plan_billing_cycle: 'Monthly',
+          frappe_version: null,
+          ipv6_address: fields.public_ipv6,
+          image_offering: fields.image_title,
+          image_description: '',
+          gateway_url: null,
+          creation: nowStr(),
+          created_by: `node:${host.name}`,
+          created_by_name: host.name,
+          has_public_ipv6: fields.public_ipv6 ? 1 : 0,
+          is_firewall_enabled: 0,
+          is_termination_protected: 0,
+          has_ipv4_internet: fields.public_ipv4 ? 1 : 0,
+          has_wireguard_access: 0,
+          sleep_after_idle_seconds: 0,
+          is_idle_sleep_available: false,
+          kernel_id: '',
+          firewall_rules: { inbound: [], outbound: [] },
+          firewall_rulesets: [],
+          ssh_key_ids: [],
+          automatic_snapshots: false,
+          ...fields,
+        } as StoredServer);
+        created += 1;
+      }
+    }
+    // A full sync drops VMs that left this node. Partial sync keeps them.
+    let removed = 0;
+    if (req.body?.full === true) {
+      const before = store.state.servers.length;
+      store.state.servers = store.state.servers.filter(
+        (s) => s.node_id !== host.id || seen.has(s.resource_id),
+      );
+      removed = before - store.state.servers.length;
+    }
+    touchNodeSeen(host);
+    host.last_sync_at = nowStr();
+    store.save();
+    v1Store.save();
+    res.json({
+      ok: true,
+      created,
+      updated,
+      removed,
+      total: seen.size,
+      sync: syncPolicy(),
+      revision: stateStore.revision(),
+    });
+  });
+
+  app.post('/api/koto/v1/schedule', (req: Request, res: Response) => {
+    const region = String(req.body?.region ?? '').trim();
+    const vcpus = Number(req.body?.vcpus ?? 0);
+    const memory = Number(req.body?.memory_megabytes ?? req.body?.memory_mib ?? 0);
+    const disk = Number(req.body?.disk_gigabytes ?? req.body?.disk_gb ?? 0);
+    if (!region || !(vcpus > 0) || !(memory > 0) || !(disk > 0)) {
+      return res
+        .status(400)
+        .json({ error: 'region, vcpus, memory_megabytes, and disk_gigabytes are required.' });
+    }
+    if (clusterMode() === 'single') {
+      const local = ensureSingleNode();
+      const { nodes } = nodeSummaries();
+      const node = nodes.find((n) => n.id === local?.id);
+      return res.json({ node, region, vcpus, memory_megabytes: memory, disk_gigabytes: disk, mode: 'single' });
+    }
+    const { nodes } = nodeSummaries();
+    const result = pickNode(
+      nodes.map((n) => ({
+        id: n.id,
+        name: n.name,
+        region: n.region,
+        status: n.status as 'Connected' | 'Stale' | 'Unreachable' | 'Pending',
+        cordoned: Boolean(n.cordoned),
+        capacity: n.capacity as NodeCapacity,
+        allocated: {
+          vcpus: n.vcpus,
+          memory_megabytes: n.memory_megabytes,
+          disk_gigabytes: n.disk_gigabytes,
+        },
+      })),
+      { region, vcpus, memory_megabytes: memory, disk_gigabytes: disk },
+    );
+    if ('error' in result) return res.status(409).json({ error: result.error });
+    const node = nodes.find((n) => n.id === result.node.id);
+    res.json({ node, region, vcpus, memory_megabytes: memory, disk_gigabytes: disk });
+  });
+
+
+
+
+  // =========================================================================
+  // 1c2. Outbound agent channel: join tokens, join, command queue
+  // =========================================================================
+  // A node behind NAT dials out. An admin creates a one-time join token.
+  // The operator runs the join command on the node. The agent trades the
+  // join token for a long-life node token, then long-polls for commands
+  // and posts results. Central stores hashes only for both tokens.
+  const joinAttempts = new Map<string, number[]>();
+  function joinRateLimited(req: Request): boolean {
+    const now = Date.now();
+    const key = req.socket?.remoteAddress || 'unknown';
+    const recent = (joinAttempts.get(key) ?? []).filter((t) => now - t < 15 * 60 * 1000);
+    if (recent.length >= 60) return true;
+    recent.push(now);
+    joinAttempts.set(key, recent);
+    return false;
+  }
+
+  function requireAdmin(req: Request, res: Response): boolean {
+    if (getAuthorizedScope(req) === 'full') return true;
+    res.status(403).json({ error: 'Admin auth is required for this work.' });
+    return false;
+  }
+
+  // Create a join token. Admin auth only. The token and the join command
+  // show one time, in this response. No list route returns them again.
+  app.post('/api/koto/v1/agent/join-tokens', (req: Request, res: Response) => {
+    if (!requireAdmin(req, res)) return;
+    const label = String(req.body?.label ?? '').trim().slice(0, 80);
+    const { token, record } = createJoinToken(label);
+    v1Store.state.join_tokens = pruneJoinTokens(v1Store.state.join_tokens);
+    v1Store.state.join_tokens.unshift(record);
+    recordEvent('agent.join_token_created', 'system', record.id, 'Agent join token created.');
+    v1Store.save();
+    const url = centralUrl(req);
+    res.status(201).json({
+      id: record.id,
+      token,
+      expires_at: record.expires_at,
+      ttl_seconds: JOIN_TOKEN_TTL_MS / 1000,
+      central_url: url,
+      join_command: `koto agent join --central ${url} --token ${token}`,
+    });
+  });
+
+  // Join token metadata for audit. No token and no hash in the response.
+  app.get('/api/koto/v1/agent/join-tokens', (req: Request, res: Response) => {
+    if (!requireAdmin(req, res)) return;
+    res.json({
+      join_tokens: v1Store.state.join_tokens.map((r) => ({
+        id: r.id,
+        label: r.label,
+        created_at: r.created_at,
+        expires_at: r.expires_at,
+        used_at: r.used_at,
+        used_by_node_id: r.used_by_node_id,
+      })),
+    });
+  });
+
+  // Trade a join token for a node identity. Single use, 15 minute life.
+  // A repeat join with a fresh token for the same agent name and region
+  // reuses the node row and rotates its node token.
+  app.post('/api/koto/v1/agent/join', (req: Request, res: Response) => {
+    if (joinRateLimited(req)) {
+      return res.status(429).json({ error: 'Too many join attempts. Try again later.' });
+    }
+    const name = String(req.body?.name ?? '').trim().slice(0, 80);
+    const region = String(req.body?.region ?? '').trim().slice(0, 64);
+    if (!name) return res.status(400).json({ error: 'Node name is required.' });
+    if (!region) return res.status(400).json({ error: 'Node region is required.' });
+    const consumed = consumeJoinToken(
+      v1Store.state.join_tokens,
+      String(req.body?.token ?? ''),
+    );
+    if (!consumed.ok) return res.status(consumed.status).json({ error: consumed.error });
+
+    const nodeToken = generateOpaqueToken('koto_node');
+    let host = v1Store.state.linked_hosts.find(
+      (h) => nodeTransport(h.transport) === 'agent' && h.name === name && h.region === region,
+    );
+    if (!host) {
+      host = {
+        id: `node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        url: '',
+        ip: '',
+        region,
+        labels: {},
+        capacity: emptyCapacity(),
+        last_heartbeat_at: null,
+        last_seen_at: null,
+        token: '',
+        token_preview: '',
+        mode: 'remote',
+        transport: 'agent',
+        link: 'agent',
+        status: 'Pending',
+        firecracker_version: '',
+        kernel_version: '',
+        arch: '',
+        kvm_available: false,
+        last_sync_at: null,
+        last_check_error: null,
+      };
+      v1Store.state.linked_hosts.unshift(host);
+    }
+    host.token = '';
+    host.token_hash = hashToken(nodeToken);
+    host.token_preview = maskToken(nodeToken);
+    host.labels = { ...(host.labels ?? {}), ...parseLabels(req.body?.labels) };
+    const capacity = parseCapacity(req.body ?? {});
+    if (capacity.cpu_cores || capacity.memory_total_mib || capacity.disk_total_gib) {
+      host.capacity = capacity;
+    }
+    applyNodeStatus(host, (req.body ?? {}) as Record<string, unknown>);
+    touchNodeSeen(host);
+    host.last_sync_at = nowStr();
+    consumed.record.used_by_node_id = host.id;
+    recordEvent('node.joined', 'node', host.id, `Agent node ${name} joined in ${region}.`);
+    v1Store.save();
+    const { nodes } = nodeSummaries();
+    res.status(201).json({
+      node_id: host.id,
+      node_token: nodeToken,
+      transport: 'agent',
+      sync: syncPolicy(),
+      revision: stateStore.revision(),
+      node: nodes.find((n) => n.id === host.id),
+    });
+  });
+
+  // Long-poll the command queue. Wait up to 25 seconds for work, then
+  // return an empty list. Delivery marks each command sent. The poll
+  // itself is a heartbeat: it sets last seen.
+  app.get('/api/koto/v1/agent/commands', async (req: Request, res: Response) => {
+    const host = nodeForBearer(req);
+    if (!host) return res.status(403).json({ error: 'Node token does not match a node.' });
+    const waitSeconds = Number(req.query.wait ?? req.query.wait_seconds ?? 25);
+    const waitMsRaw = Number(req.query.wait_ms ?? NaN);
+    const waitMs = Math.min(
+      AGENT_POLL_MAX_WAIT_MS,
+      Math.max(
+        0,
+        Number.isFinite(waitMsRaw)
+          ? waitMsRaw
+          : (Number.isFinite(waitSeconds) ? waitSeconds : 25) * 1000,
+      ),
+    );
+    const seenWasFresh = agentSeenFresh(host.last_seen_at ?? host.last_heartbeat_at);
+    touchNodeSeen(host);
+    let queued = takeQueuedCommands(v1Store.state.commands, host.id);
+    if (!queued.length && waitMs > 0) {
+      const controller = new AbortController();
+      const onClose = () => controller.abort();
+      req.on('close', onClose);
+      await commandWaiters.wait(host.id, waitMs, controller.signal);
+      req.off('close', onClose);
+      if (res.writableEnded) return;
+      touchNodeSeen(host);
+      queued = takeQueuedCommands(v1Store.state.commands, host.id);
+    }
+    for (const command of queued) {
+      recordEvent(
+        'command.sent',
+        'command',
+        command.id,
+        `${command.action} sent to agent node ${host.name}.`,
+      );
+    }
+    // Persist last seen at lease cadence, not on each empty poll cycle.
+    if (queued.length || !seenWasFresh) v1Store.save();
+    res.json({
+      node_id: host.id,
+      revision: stateStore.revision(),
+      sync: syncPolicy(),
+      commands: queued.map((c) => ({
+        id: c.id,
+        command_id: c.id,
+        action: c.action,
+        target_type: c.target_type,
+        target_id: c.target_id,
+        node_id: c.node_id,
+        status: c.status,
+        payload: c.payload,
+        ts: c.ts,
+      })),
+    });
+  });
+
+  // Post one command result. Transitions sent -> acked or sent -> failed.
+  app.post('/api/koto/v1/agent/commands/:id/result', (req: Request, res: Response) => {
+    const host = nodeForBearer(req);
+    if (!host) return res.status(403).json({ error: 'Node token does not match a node.' });
+    const command = v1Store.state.commands.find((c) => c.id === req.params.id);
+    if (!command) return res.status(404).json({ error: 'Command not found' });
+    if (command.node_id !== host.id) {
+      return res.status(403).json({ error: 'Command belongs to another node.' });
+    }
+    const applied = applyCommandResult(command, (req.body ?? {}) as Record<string, unknown>);
+    if (!applied.ok) return res.status(applied.status).json({ error: applied.error });
+    applyCommandToVmRecord(command);
+    applyDeepenCommandResult(command);
+    touchNodeSeen(host);
+    recordEvent(
+      `command.${command.status}`,
+      'command',
+      command.id,
+      `${command.action} for ${command.target_id}: ${command.detail}`,
+      command.status === 'failed' ? 'error' : 'info',
+    );
+    v1Store.save();
+    res.json({ ok: true, command });
+  });
+
+  // Watch: revision long-poll for the UI and agents. A client sends the
+  // last revision it saw. The call waits up to 25 seconds and returns
+  // at once when state changes. No fast polling loop is needed.
+  app.get('/api/koto/v1/watch', async (req: Request, res: Response) => {
+    const sinceRaw = Number(req.query.since ?? NaN);
+    const waitSeconds = Number(req.query.wait ?? 25);
+    const waitMs = Math.min(
+      AGENT_POLL_MAX_WAIT_MS,
+      Math.max(0, (Number.isFinite(waitSeconds) ? waitSeconds : 25) * 1000),
+    );
+    if (!Number.isFinite(sinceRaw)) {
+      return res.json({
+        revision: stateStore.revision(),
+        changed: false,
+        keys: [],
+        server_time: new Date().toISOString(),
+      });
+    }
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    req.on('close', onClose);
+    const result = await stateStore.waitForRevision(
+      Math.floor(sinceRaw),
+      waitMs,
+      controller.signal,
+    );
+    req.off('close', onClose);
+    if (res.writableEnded) return;
+    res.json({ ...result, server_time: new Date().toISOString() });
+  });
+
+  // =========================================================================
+  // 1d. Cluster v2: mode, projects, groups, events, commands
+  // =========================================================================
+  function clusterMode() {
+    return resolveMode(v1Store.state.mode, process.env.KOTO_CENTRAL_MODE);
+  }
+  function recordEvent(
+    kind: string,
+    subjectType: EventRecord['subject_type'],
+    subjectId: string,
+    message: string,
+    level: EventRecord['level'] = 'info',
+  ) {
+    v1Store.state.events.unshift({
+      id: `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: new Date().toISOString(),
+      kind,
+      subject_type: subjectType,
+      subject_id: subjectId,
+      message,
+      level,
+    });
+    v1Store.state.events = v1Store.state.events.slice(0, 1000);
+  }
+  function ensureSingleNode() {
+    if (clusterMode() !== 'single') return null;
+    let host = v1Store.state.linked_hosts.find((h) => h.id === 'node-local');
+    if (!host) {
+      const token = generateOpaqueToken('koto_ht');
+      host = {
+        id: 'node-local',
+        name: 'local-node',
+        url: process.env.KOTO_LOCAL_NODE_URL || 'http://127.0.0.1:8080',
+        ip: '127.0.0.1',
+        port: 8080,
+        region: process.env.KOTO_LOCAL_REGION || 'local',
+        labels: { 'koto.io/mode': 'single' },
+        capacity: emptyCapacity(),
+        last_heartbeat_at: null,
+        token,
+        token_preview: maskToken(token),
+        mode: 'local',
+        transport: 'direct',
+        link: 'http',
+        last_seen_at: null,
+        status: 'Pending',
+        firecracker_version: '',
+        kernel_version: '',
+        arch: '',
+        kvm_available: false,
+        last_sync_at: null,
+        last_check_error: null,
+      };
+      v1Store.state.linked_hosts.unshift(host);
+      recordEvent('node.joined', 'node', host.id, 'Local node auto-registered in single-node mode.');
+      v1Store.save();
+    }
+    return host;
+  }
+  ensureSingleNode();
+
+  app.get('/api/koto/v1/cluster/mode', (_req: Request, res: Response) => {
+    const local = ensureSingleNode();
+    res.json({
+      mode: clusterMode(),
+      env_override: Boolean(process.env.KOTO_CENTRAL_MODE),
+      local_node_id: local?.id ?? null,
+    });
+  });
+  app.put('/api/koto/v1/cluster/mode', (req: Request, res: Response) => {
+    const mode = String(req.body?.mode ?? '');
+    if (mode !== 'single' && mode !== 'multi') {
+      return res.status(400).json({ error: 'Mode must be single or multi.' });
+    }
+    v1Store.state.mode = mode;
+    recordEvent('cluster.mode', 'system', 'central', `Cluster mode set to ${mode}.`);
+    v1Store.save();
+    const local = ensureSingleNode();
+    res.json({ mode: clusterMode(), local_node_id: local?.id ?? null });
+  });
+
+  app.get('/api/koto/v1/overview', (_req: Request, res: Response) => {
+    ensureSingleNode();
+    const { nodes, regions } = nodeSummaries();
+    const capacity = nodes.reduce(
+      (acc, n) => ({
+        cpu_cores: acc.cpu_cores + (n.capacity?.cpu_cores ?? 0),
+        memory_total_mib: acc.memory_total_mib + (n.capacity?.memory_total_mib ?? 0),
+        disk_total_gib: acc.disk_total_gib + (n.capacity?.disk_total_gib ?? 0),
+        allocated_vcpus: acc.allocated_vcpus + n.vcpus,
+        allocated_memory_megabytes: acc.allocated_memory_megabytes + n.memory_megabytes,
+        allocated_disk_gigabytes: acc.allocated_disk_gigabytes + n.disk_gigabytes,
+      }),
+      { cpu_cores: 0, memory_total_mib: 0, disk_total_gib: 0, allocated_vcpus: 0, allocated_memory_megabytes: 0, allocated_disk_gigabytes: 0 },
+    );
+    res.json({
+      mode: clusterMode(),
+      revision: stateStore.revision(),
+      store: stateStore.kind,
+      nodes: nodes.length,
+      connected_nodes: nodes.filter((n) => n.status === 'Connected').length,
+      regions,
+      vms: store.state.servers.length,
+      running_vms: store.state.servers.filter((s) => s.status === 'Running').length,
+      projects: v1Store.state.projects.length,
+      capacity,
+      events: v1Store.state.events.slice(0, 20),
+      commands: v1Store.state.commands.slice(0, 20),
+    });
+  });
+
+  function projectUse(name: string) {
+    const vms = store.state.servers.filter((s) => (s.project || 'default') === name);
+    return {
+      vms: vms.length,
+      vcpus: vms.reduce((a, s) => a + s.vcpus, 0),
+      memory_megabytes: vms.reduce((a, s) => a + s.memory_megabytes, 0),
+      disk_gigabytes: vms.reduce((a, s) => a + s.disk_gigabytes, 0),
+    };
+  }
+  app.get('/api/koto/v1/projects', (_req: Request, res: Response) => {
+    res.json({
+      projects: v1Store.state.projects.map((p) => ({ ...p, use: projectUse(p.name) })),
+    });
+  });
+  app.post('/api/koto/v1/projects', (req: Request, res: Response) => {
+    const name = String(req.body?.name ?? '').trim().toLowerCase().slice(0, 64);
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) {
+      return res.status(400).json({ error: 'Project name must be lowercase letters, digits, and hyphens.' });
+    }
+    if (v1Store.state.projects.some((p) => p.name === name)) {
+      return res.status(409).json({ error: 'Project exists.' });
+    }
+    const project: ProjectRecord = {
+      id: `prj-${Date.now().toString(36)}`,
+      name,
+      labels: parseLabels(req.body?.labels),
+      quota: parseProjectQuota(req.body?.quota),
+      created_at: new Date().toISOString(),
+    };
+    v1Store.state.projects.push(project);
+    recordEvent('project.created', 'project', project.id, `Project ${name} created.`);
+    v1Store.save();
+    res.status(201).json({ project: { ...project, use: projectUse(name) } });
+  });
+  app.delete('/api/koto/v1/projects/:id', (req: Request, res: Response) => {
+    const gate = commandGate('project.delete', req.body?.confirm ?? req.query.confirm === 'true');
+    if (!gate.ok) return res.status(400).json({ error: gate.error });
+    const project = v1Store.state.projects.find((p) => p.id === req.params.id || p.name === req.params.id);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    v1Store.state.projects = v1Store.state.projects.filter((p) => p.id !== project.id);
+    recordEvent('project.deleted', 'project', project.id, `Project ${project.name} deleted.`, 'warn');
+    v1Store.save();
+    res.json({ ok: true });
+  });
+
+  function groupActual(group: VmGroupRecord) {
+    return store.state.servers.filter(
+      (s) => s.group_id === group.id || s.labels?.['koto.io/group'] === group.name,
+    );
+  }
+  app.get('/api/koto/v1/groups', (_req: Request, res: Response) => {
+    res.json({
+      groups: v1Store.state.vm_groups.map((g) => ({
+        ...g,
+        reconcile: reconcileGroup(g, groupActual(g)),
+      })),
+    });
+  });
+  app.post('/api/koto/v1/groups', (req: Request, res: Response) => {
+    const name = String(req.body?.name ?? '').trim().toLowerCase().slice(0, 64);
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) {
+      return res.status(400).json({ error: 'Group name must be lowercase letters, digits, and hyphens.' });
+    }
+    const template = {
+      vcpus: Math.max(1, Number(req.body?.template?.vcpus ?? req.body?.vcpus ?? 2) || 2),
+      memory_megabytes: Math.max(256, Number(req.body?.template?.memory_megabytes ?? req.body?.memory_megabytes ?? 4096) || 4096),
+      disk_gigabytes: Math.max(1, Number(req.body?.template?.disk_gigabytes ?? req.body?.disk_gigabytes ?? 40) || 40),
+      image: String(req.body?.template?.image ?? req.body?.image ?? '').slice(0, 128),
+    };
+    const replicas = Math.max(0, Math.floor(Number(req.body?.replicas ?? 1) || 0));
+    const projectName = String(req.body?.project ?? 'default').slice(0, 64);
+    const project = v1Store.state.projects.find((p) => p.name === projectName);
+    if (project) {
+      const error = quotaError(project, projectUse(projectName), {
+        vms: replicas,
+        vcpus: replicas * template.vcpus,
+        memory_megabytes: replicas * template.memory_megabytes,
+        disk_gigabytes: replicas * template.disk_gigabytes,
+      });
+      if (error) return res.status(409).json({ error });
+    }
+    const group: VmGroupRecord = {
+      id: `grp-${Date.now().toString(36)}`,
+      name,
+      project: projectName,
+      region: String(req.body?.region ?? (clusterMode() === 'single' ? 'local' : '')).slice(0, 64),
+      replicas,
+      template,
+      labels: parseLabels(req.body?.labels),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    v1Store.state.vm_groups.push(group);
+    recordEvent('group.created', 'project', group.id, `VM group ${name} wants ${replicas} replicas.`);
+    v1Store.save();
+    res.status(201).json({ group: { ...group, reconcile: reconcileGroup(group, groupActual(group)) } });
+  });
+  app.put('/api/koto/v1/groups/:id', (req: Request, res: Response) => {
+    const group = v1Store.state.vm_groups.find((g) => g.id === req.params.id || g.name === req.params.id);
+    if (!group) return res.status(404).json({ error: 'Group not found' });
+    if (req.body?.replicas !== undefined) {
+      group.replicas = Math.max(0, Math.floor(Number(req.body.replicas) || 0));
+    }
+    if (req.body?.labels !== undefined) group.labels = parseLabels(req.body.labels);
+    group.updated_at = new Date().toISOString();
+    recordEvent('group.updated', 'project', group.id, `VM group ${group.name} wants ${group.replicas} replicas.`);
+    v1Store.save();
+    res.json({ group: { ...group, reconcile: reconcileGroup(group, groupActual(group)) } });
+  });
+
+  function findGroup(id: string) {
+    return v1Store.state.vm_groups.find((g) => g.id === id || g.name === id);
+  }
+  // Scale: set desired replicas. Quota checks the growth delta.
+  app.post('/api/koto/v1/groups/:id/scale', (req: Request, res: Response) => {
+    const group = findGroup(String(req.params.id));
+    if (!group) return res.status(404).json({ error: 'Group not found' });
+    const replicas = Math.max(0, Math.floor(Number(req.body?.replicas) || 0));
+    const delta = replicas - group.replicas;
+    if (delta > 0) {
+      const project = v1Store.state.projects.find((p) => p.name === group.project);
+      if (project) {
+        const error = quotaError(project, projectUse(group.project), {
+          vms: delta,
+          vcpus: delta * group.template.vcpus,
+          memory_megabytes: delta * group.template.memory_megabytes,
+          disk_gigabytes: delta * group.template.disk_gigabytes,
+        });
+        if (error) return res.status(409).json({ error });
+      }
+    }
+    group.replicas = replicas;
+    group.updated_at = new Date().toISOString();
+    recordEvent('group.scaled', 'project', group.id, `VM group ${group.name} scaled to ${replicas} replicas.`);
+    v1Store.save();
+    res.json({ group: { ...group, reconcile: reconcileGroup(group, groupActual(group)) } });
+  });
+  // Rollout restart: restart each actual replica through the command layer.
+  app.post('/api/koto/v1/groups/:id/rollout', async (req: Request, res: Response) => {
+    const group = findGroup(String(req.params.id));
+    if (!group) return res.status(404).json({ error: 'Group not found' });
+    const actual = groupActual(group);
+    const commands = [];
+    for (const vm of actual) {
+      commands.push(
+        await dispatchCommand('vm.restart', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+          group_id: group.id,
+          rollout: true,
+        }),
+      );
+    }
+    recordEvent('group.rollout', 'project', group.id, `Rollout restart for group ${group.name}: ${commands.length} VMs.`);
+    v1Store.save();
+    res.json({ ok: true, group_id: group.id, commands });
+  });
+  // Reconcile act: create missing replicas, start stopped ones. Delete
+  // of excess replicas needs confirm=true, like other destructive work.
+  app.post('/api/koto/v1/groups/:id/reconcile', async (req: Request, res: Response) => {
+    const group = findGroup(String(req.params.id));
+    if (!group) return res.status(404).json({ error: 'Group not found' });
+    const actual = groupActual(group);
+    const plan = reconcileGroup(group, actual);
+    const commands: CommandRecord[] = [];
+    for (const action of plan.pending_actions) {
+      if (action.action === 'create') {
+        for (let i = 0; i < action.count; i += 1) {
+          const name = `${group.name}-${actual.length + i + 1}`;
+          const result = await createVm(name, {
+            name,
+            region: group.region,
+            project: group.project,
+            group_id: group.id,
+            labels: { ...group.labels, 'koto.io/group': group.name },
+            vcpus: group.template.vcpus,
+            memory_megabytes: group.template.memory_megabytes,
+            disk_gigabytes: group.template.disk_gigabytes,
+            image: group.template.image,
+          });
+          const command = (result.body as { command?: CommandRecord }).command;
+          if (command) commands.push(command);
+        }
+      } else if (action.action === 'start') {
+        for (const vm of actual.filter((x) => x.status !== 'Running')) {
+          commands.push(
+            await dispatchCommand('vm.start', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+              group_id: group.id,
+            }),
+          );
+        }
+      } else if (action.action === 'delete' && req.body?.confirm === true) {
+        const excess = actual.slice(group.replicas);
+        for (const vm of excess) {
+          commands.push(
+            await dispatchCommand('vm.delete', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+              group_id: group.id,
+            }),
+          );
+        }
+      }
+    }
+    recordEvent('group.reconciled', 'project', group.id, `Group ${group.name} reconcile ran ${commands.length} commands.`);
+    v1Store.save();
+    res.json({
+      ok: true,
+      plan,
+      commands,
+      group: { ...group, reconcile: reconcileGroup(group, groupActual(group)) },
+    });
+  });
+  app.delete('/api/koto/v1/groups/:id', (req: Request, res: Response) => {
+    const gate = commandGate('project.delete', req.body?.confirm ?? req.query.confirm === 'true');
+    if (!gate.ok) return res.status(400).json({ error: gate.error });
+    const group = findGroup(String(req.params.id));
+    if (!group) return res.status(404).json({ error: 'Group not found' });
+    v1Store.state.vm_groups = v1Store.state.vm_groups.filter((g) => g.id !== group.id);
+    recordEvent('group.deleted', 'project', group.id, `VM group ${group.name} deleted.`, 'warn');
+    v1Store.save();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/koto/v1/events', (req: Request, res: Response) => {
+    const subject = String(req.query.subject ?? '');
+    const kind = String(req.query.kind ?? '');
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 100) || 100));
+    const events = v1Store.state.events.filter(
+      (e) => (!subject || e.subject_id === subject) && (!kind || e.kind === kind),
+    );
+    res.json({ events: events.slice(0, limit), total: events.length });
+  });
+  app.get('/api/koto/v1/commands', (req: Request, res: Response) => {
+    const status = String(req.query.status ?? '');
+    const commands = v1Store.state.commands.filter((c) => !status || c.status === status);
+    res.json({ commands: commands.slice(0, 200), total: commands.length });
+  });
+
+  // Command dispatch. Transport choice per node:
+  // - transport=agent and the agent was seen recently: queue the command.
+  //   It stays pending until the agent long-polls it (sent), then the
+  //   agent result acks or fails it.
+  // - transport=agent, agent stale, node also has a direct URL: try the
+  //   direct IP path first. If that call fails, queue for the agent.
+  // - transport=direct: Central calls the node daemon API at once.
+  // The contract is in docs/node-api.md. Each command records pending,
+  // sent, then acked or failed, plus an event.
+  const NODE_ENDPOINTS: Record<string, (id: string) => string> = {
+    'vm.create': () => '/api/node/vms',
+    'vm.start': (id) => `/api/node/vms/${encodeURIComponent(id)}/start`,
+    'vm.stop': (id) => `/api/node/vms/${encodeURIComponent(id)}/stop`,
+    'vm.restart': (id) => `/api/node/vms/${encodeURIComponent(id)}/restart`,
+    'vm.delete': (id) => `/api/node/vms/${encodeURIComponent(id)}/delete`,
+    'vm.resize': (id) => `/api/node/vms/${encodeURIComponent(id)}/resize`,
+    'vm.snapshot': (id) => `/api/node/vms/${encodeURIComponent(id)}/snapshot`,
+    'vm.restore': (id) => `/api/node/vms/${encodeURIComponent(id)}/restore`,
+    'vm.console': (id) => `/api/node/vms/${encodeURIComponent(id)}/console`,
+    'vm.logs': (id) => `/api/node/vms/${encodeURIComponent(id)}/logs`,
+    'vm.exec': (id) => `/api/node/vms/${encodeURIComponent(id)}/exec`,
+    'vm.pause': (id) => `/api/node/vms/${encodeURIComponent(id)}/pause`,
+    'vm.unpause': (id) => `/api/node/vms/${encodeURIComponent(id)}/unpause`,
+    'vm.kill': (id) => `/api/node/vms/${encodeURIComponent(id)}/kill`,
+    'vm.attach': (id) => `/api/node/vms/${encodeURIComponent(id)}/attach`,
+    'vm.cp': (id) => `/api/node/vms/${encodeURIComponent(id)}/cp`,
+    'vm.top': (id) => `/api/node/vms/${encodeURIComponent(id)}/top`,
+    'vm.debug': (id) => `/api/node/vms/${encodeURIComponent(id)}/debug`,
+    'vm.commit': (id) => `/api/node/vms/${encodeURIComponent(id)}/commit`,
+    'vm.rename': (id) => `/api/node/vms/${encodeURIComponent(id)}/rename`,
+    'vm.port-forward': (id) => `/api/node/vms/${encodeURIComponent(id)}/port-forward`,
+    'vm.stats': (id) => `/api/node/vms/${encodeURIComponent(id)}/stats`,
+    'vm.wait': (id) => `/api/node/vms/${encodeURIComponent(id)}/wait`,
+    'vm.inspect': (id) => `/api/node/vms/${encodeURIComponent(id)}/inspect`,
+    'image.build': () => '/api/node/images/build',
+    'image.save': () => '/api/node/images/save',
+    'image.load': () => '/api/node/images/load',
+    'compose.up': () => '/api/node/compose/up',
+    'compose.down': () => '/api/node/compose/down',
+    'node.drain': () => '/api/node/drain',
+    'node.logs': () => '/api/node/logs',
+  };
+
+  // Direct IP path. Returns true when the node acked. On failure the
+  // command holds the error detail; the caller decides failed vs queue.
+  async function tryDirectDispatch(
+    command: CommandRecord,
+    host: LinkedHost,
+    endpoint: (id: string) => string,
+    payload: Record<string, unknown>,
+  ): Promise<boolean> {
+    command.transport = 'direct';
+    command.status = 'sent';
+    command.updated_at = new Date().toISOString();
+    recordEvent(
+      'command.sent',
+      'command',
+      command.id,
+      `${command.action} sent to node ${host.name}.`,
+    );
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const response = await fetch(
+        `${host.url.replace(/\/+$/, '')}${endpoint(command.target_id)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(host.token ? { Authorization: `Bearer ${host.token}` } : {}),
+          },
+          body: JSON.stringify({
+            command_id: command.id,
+            action: command.action,
+            target_id: command.target_id,
+            ...payload,
+          }),
+          signal: controller.signal,
+        },
+      ).finally(() => clearTimeout(timer));
+      const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!response.ok) {
+        throw new Error(String(body.error ?? `Node returned HTTP ${response.status}`));
+      }
+      command.status = 'acked';
+      command.detail = String(body.detail ?? body.message ?? 'Node acked the command.');
+      command.result = { ok: true, detail: command.detail };
+      if (body.console_url) {
+        command.payload = { ...payload, console_url: body.console_url };
+        command.result.console_url = String(body.console_url);
+      }
+      if (body.logs) {
+        command.payload = { ...payload, logs: body.logs };
+        command.result.logs = body.logs;
+      }
+      for (const key of ['processes', 'stats'] as const) {
+        if (body[key] !== undefined) command.result[key] = body[key];
+      }
+      if (typeof body.content_base64 === 'string') {
+        command.result.content_base64 = body.content_base64.slice(0, 1_500_000);
+      }
+      touchNodeSeen(host);
+      return true;
+    } catch (error) {
+      command.detail = error instanceof Error ? error.message : 'Node dispatch failed.';
+      return false;
+    }
+  }
+
+  function queueForAgent(command: CommandRecord, host: LinkedHost, note?: string) {
+    command.transport = 'agent';
+    command.status = 'pending';
+    command.detail = note ?? `Queued for agent node ${host.name}.`;
+    command.updated_at = new Date().toISOString();
+    recordEvent(
+      'command.queued',
+      'command',
+      command.id,
+      `${command.action} queued for agent node ${host.name}.`,
+    );
+    commandWaiters.notify(host.id);
+  }
+
+  // Central keeps a VM record for each desired VM. Create writes the
+  // record at once (Stopped). An acked command moves it: create, start,
+  // and restart to Running, stop to Stopped, delete removes it. A queued
+  // agent command leaves the record in place until its result acks.
+  function upsertVmRecord(input: {
+    id: string;
+    name: string;
+    nodeId: string;
+    region: string;
+    project: string;
+    groupId?: string;
+    labels: Record<string, string>;
+    vcpus: number;
+    memory_megabytes: number;
+    disk_gigabytes: number;
+    image: string;
+  }): StoredServer {
+    let vm = store.state.servers.find(
+      (x) => x.resource_id === input.id || x.name === input.id,
+    );
+    if (!vm) {
+      vm = {
+        resource_id: input.id,
+        name: input.id,
+        title: input.name,
+        atlas_vm_id: '',
+        team: TEAM_NAME,
+        sleep_state: '',
+        plan: '',
+        plan_title: '',
+        plan_rate: 0,
+        plan_currency: 'USD',
+        plan_billing_cycle: 'Monthly',
+        frappe_version: null,
+        region: input.region,
+        node_id: input.nodeId,
+        project: input.project,
+        group_id: input.groupId ?? '',
+        labels: input.labels,
+        health: 'Unknown',
+        status: 'Stopped',
+        vcpus: input.vcpus,
+        memory_megabytes: input.memory_megabytes,
+        disk_gigabytes: input.disk_gigabytes,
+        ipv6_address: null,
+        public_ipv4: null,
+        public_ipv6: null,
+        image_title: input.image,
+        image_offering: input.image,
+        image_description: '',
+        gateway_url: null,
+        creation: nowStr(),
+        created_by: 'central',
+        created_by_name: 'Central',
+        has_public_ipv6: 0,
+        is_firewall_enabled: 0,
+        is_termination_protected: 0,
+        has_ipv4_internet: 0,
+        has_wireguard_access: 0,
+        sleep_after_idle_seconds: 0,
+        is_idle_sleep_available: false,
+        kernel_id: '',
+        firewall_rules: { inbound: [], outbound: [] },
+        firewall_rulesets: [],
+        ssh_key_ids: [],
+        automatic_snapshots: false,
+        state_observed_at: nowStr(),
+      } as StoredServer;
+      store.state.servers.unshift(vm);
+    } else {
+      vm.title = input.name;
+      vm.node_id = input.nodeId || vm.node_id;
+      vm.region = input.region || vm.region;
+      vm.project = input.project;
+      if (input.groupId !== undefined) vm.group_id = input.groupId;
+      vm.labels = { ...(vm.labels ?? {}), ...input.labels };
+      vm.vcpus = input.vcpus;
+      vm.memory_megabytes = input.memory_megabytes;
+      vm.disk_gigabytes = input.disk_gigabytes;
+      if (input.image) {
+        vm.image_title = input.image;
+        vm.image_offering = input.image;
+      }
+    }
+    vm.state_observed_at = nowStr();
+    store.save();
+    return vm;
+  }
+
+  function applyCommandToVmRecord(command: CommandRecord) {
+    if (command.target_type !== 'vm' || command.status !== 'acked') return;
+    const vm = store.state.servers.find(
+      (x) => x.resource_id === command.target_id || x.name === command.target_id,
+    );
+    if (command.action === 'vm.delete') {
+      store.state.servers = store.state.servers.filter((x) => x !== vm);
+      store.save();
+      return;
+    }
+    if (!vm) return;
+    if (['vm.create', 'vm.start', 'vm.restart', 'vm.unpause'].includes(command.action)) {
+      vm.status = 'Running';
+      vm.health = 'Healthy';
+    } else if (command.action === 'vm.pause') {
+      vm.status = 'Paused';
+    } else if (command.action === 'vm.stop' || command.action === 'vm.kill') {
+      vm.status = 'Stopped';
+      vm.health = 'Unknown';
+    } else if (command.action === 'vm.resize') {
+      const payload = command.payload;
+      if (Number(payload.vcpus) > 0) vm.vcpus = Number(payload.vcpus);
+      if (Number(payload.memory_megabytes) > 0) {
+        vm.memory_megabytes = Number(payload.memory_megabytes);
+      }
+      if (Number(payload.disk_gigabytes) > 0) {
+        vm.disk_gigabytes = Number(payload.disk_gigabytes);
+      }
+    }
+    vm.state_observed_at = nowStr();
+    store.save();
+  }
+
+  async function dispatchCommand(
+    action: string,
+    targetType: CommandRecord['target_type'],
+    targetId: string,
+    nodeId: string,
+    payload: Record<string, unknown>,
+  ): Promise<CommandRecord> {
+    const command: CommandRecord = {
+      id: `cmd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      action,
+      target_type: targetType,
+      target_id: targetId,
+      node_id: nodeId,
+      status: 'pending',
+      detail: '',
+      payload,
+    };
+    v1Store.state.commands.unshift(command);
+    recordEvent('command.pending', 'command', command.id, `${action} for ${targetId} is pending.`);
+    const host = v1Store.state.linked_hosts.find((h) => h.id === nodeId);
+    const endpoint = NODE_ENDPOINTS[action];
+    if (!host || !endpoint) {
+      command.status = 'failed';
+      command.detail = !host ? 'Target node not found.' : `No node endpoint for ${action}.`;
+    } else if (nodeTransport(host.transport) === 'agent') {
+      const seenFresh = agentSeenFresh(host.last_seen_at ?? host.last_heartbeat_at);
+      if (seenFresh || !host.url) {
+        // Preferred path for agent nodes: the outbound queue.
+        queueForAgent(command, host);
+      } else {
+        // Agent is stale but a direct address exists: fall back to the
+        // direct IP path, and queue if that path fails too.
+        const acked = await tryDirectDispatch(command, host, endpoint, payload);
+        if (!acked) {
+          const directError = command.detail;
+          queueForAgent(
+            command,
+            host,
+            `Direct path failed (${directError}). Queued for agent node ${host.name}.`,
+          );
+        }
+      }
+    } else {
+      const acked = await tryDirectDispatch(command, host, endpoint, payload);
+      if (!acked) command.status = 'failed';
+    }
+    command.updated_at = new Date().toISOString();
+    recordEvent(
+      `command.${command.status}`,
+      'command',
+      command.id,
+      `${action} for ${targetId}: ${command.detail}`,
+      command.status === 'failed' ? 'error' : 'info',
+    );
+    applyCommandToVmRecord(command);
+    v1Store.state.commands = v1Store.state.commands.slice(0, 1000);
+    v1Store.save();
+    return command;
+  }
+
+  function nodeForVm(vmId: string): string {
+    const vm = store.state.servers.find((s) => s.resource_id === vmId || s.name === vmId);
+    if (vm?.node_id) return vm.node_id;
+    if (clusterMode() === 'single') return ensureSingleNode()?.id ?? '';
+    const { nodes, nodeIdFor } = nodeSummaries();
+    if (vm) return nodeIdFor(vm);
+    return nodes.find((n) => n.status === 'Connected' && !n.id.startsWith('region:'))?.id ?? '';
+  }
+
+  app.post('/api/koto/v1/commands', async (req: Request, res: Response) => {
+    const action = String(req.body?.action ?? '');
+    const targetId = String(req.body?.target_id ?? '');
+    const payload = (req.body?.payload ?? {}) as Record<string, unknown>;
+    const gate = commandGate(action, req.body?.confirm);
+    if (!gate.ok) return res.status(400).json({ error: gate.error });
+
+    if (action === 'project.create' || action === 'project.delete') {
+      // Project commands run in Central. No node dispatch is needed.
+      if (action === 'project.create') {
+        const name = String(payload.name ?? targetId).trim().toLowerCase();
+        if (!name || v1Store.state.projects.some((p) => p.name === name)) {
+          return res.status(409).json({ error: 'Project name is invalid or taken.' });
+        }
+        const project: ProjectRecord = {
+          id: `prj-${Date.now().toString(36)}`, name,
+          labels: parseLabels(payload.labels), quota: parseProjectQuota(payload.quota),
+          created_at: new Date().toISOString(),
+        };
+        v1Store.state.projects.push(project);
+        recordEvent('project.created', 'project', project.id, `Project ${name} created.`);
+        v1Store.save();
+        return res.status(201).json({ ok: true, project });
+      }
+      const before = v1Store.state.projects.length;
+      v1Store.state.projects = v1Store.state.projects.filter((p) => p.id !== targetId && p.name !== targetId);
+      recordEvent('project.deleted', 'project', targetId, `Project ${targetId} deleted.`, 'warn');
+      v1Store.save();
+      return res.json({ ok: v1Store.state.projects.length < before });
+    }
+    if (action === 'token.create' || action === 'token.revoke') {
+      if (action === 'token.create') {
+        const scope = (['full', 'sync', 'read'].includes(String(payload.scope))
+          ? String(payload.scope) : 'read') as 'full' | 'sync' | 'read';
+        const token = generateOpaqueToken('koto_ct');
+        const record = {
+          id: `tok-${Date.now().toString(36)}`,
+          label: String(payload.label ?? 'koto CLI token').slice(0, 80),
+          token, token_preview: maskToken(token), scope,
+          created_at: nowStr(), last_used_at: null,
+        };
+        v1Store.state.central_tokens.unshift(record);
+        recordEvent('token.created', 'system', record.id, `Token ${record.label} created with ${scope} scope.`);
+        v1Store.save();
+        return res.status(201).json({ ok: true, token: record });
+      }
+      const before = v1Store.state.central_tokens.length;
+      v1Store.state.central_tokens = v1Store.state.central_tokens.filter((t) => t.id !== targetId);
+      recordEvent('token.revoked', 'system', targetId, `Token ${targetId} revoked.`, 'warn');
+      v1Store.save();
+      return res.json({ ok: v1Store.state.central_tokens.length < before });
+    }
+    if (action.startsWith('node.')) {
+      const host = v1Store.state.linked_hosts.find((h) => h.id === targetId);
+      if (!host) return res.status(404).json({ error: 'Node not found' });
+      if (action === 'node.cordon' || action === 'node.uncordon') {
+        host.cordoned = action === 'node.cordon';
+        if (!host.cordoned) host.draining = false;
+        recordEvent(action, 'node', host.id, `Node ${host.name} ${host.cordoned ? 'cordoned' : 'uncordoned'}.`);
+        v1Store.save();
+        return res.json({ ok: true, node_id: host.id, cordoned: host.cordoned });
+      }
+      if (action === 'node.remove') {
+        v1Store.state.linked_hosts = v1Store.state.linked_hosts.filter((h) => h.id !== host.id);
+        recordEvent('node.removed', 'node', host.id, `Node ${host.name} removed.`, 'warn');
+        v1Store.save();
+        return res.json({ ok: true });
+      }
+      if (action === 'node.drain') {
+        host.cordoned = true;
+        host.draining = true;
+        v1Store.save();
+        const command = await dispatchCommand(action, 'node', host.id, host.id, payload);
+        return res.json({ command });
+      }
+      if (action === 'node.logs') {
+        const command = await dispatchCommand(action, 'node', host.id, host.id, payload);
+        return res.json({ command });
+      }
+      return res.status(400).json({ error: `Unknown action ${action}.` });
+    }
+    if (action === 'vm.create') {
+      const result = await createVm(targetId, payload);
+      return res.status(result.status).json(result.body);
+    }
+    if (action.startsWith('vm.')) {
+      const command = await dispatchCommand(action, 'vm', targetId, nodeForVm(targetId), payload);
+      return res.status(command.status === 'failed' ? 502 : 200).json({ command });
+    }
+    return res.status(400).json({ error: `Unknown action ${action}.` });
+  });
+
+  // Docker-like VM surface. run/create, ps/list, start, stop, restart,
+  // rm, logs, exec, console, and inspect map onto the command layer, so
+  // agent queue and direct dispatch both work behind each verb.
+  async function createVm(
+    targetId: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const name = String(payload.name ?? targetId ?? '').trim().slice(0, 80);
+    const vmId = (targetId || name || `vm-${Date.now().toString(36)}`)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .slice(0, 80);
+    if (!vmId) return { status: 400, body: { error: 'VM name is required.' } };
+    const region = String(payload.region ?? (clusterMode() === 'single' ? 'local' : ''));
+    const size = {
+      vcpus: Math.max(1, Number(payload.vcpus ?? payload.cpus ?? 2) || 2),
+      memory_megabytes: Math.max(
+        256,
+        Number(payload.memory_megabytes ?? payload.memory_mib ?? 4096) || 4096,
+      ),
+      disk_gigabytes: Math.max(1, Number(payload.disk_gigabytes ?? payload.disk_gb ?? 40) || 40),
+    };
+    const projectName = String(payload.project ?? 'default').slice(0, 64);
+    const existing = store.state.servers.find(
+      (x) => x.resource_id === vmId || x.name === vmId,
+    );
+    const project = v1Store.state.projects.find((p) => p.name === projectName);
+    if (project && !existing) {
+      const error = quotaError(project, projectUse(projectName), { vms: 1, ...size });
+      if (error) return { status: 409, body: { error } };
+    }
+    let nodeId = String(payload.node_id ?? '');
+    if (clusterMode() === 'single') {
+      nodeId = ensureSingleNode()?.id ?? '';
+    } else if (!nodeId && region) {
+      const { nodes } = nodeSummaries();
+      const picked = pickNode(
+        nodes.map((n) => ({
+          id: n.id, name: n.name, region: n.region,
+          status: n.status as 'Connected' | 'Stale' | 'Unreachable' | 'Pending',
+          cordoned: Boolean((n as { cordoned?: boolean }).cordoned),
+          capacity: n.capacity as NodeCapacity,
+          allocated: { vcpus: n.vcpus, memory_megabytes: n.memory_megabytes, disk_gigabytes: n.disk_gigabytes },
+        })),
+        { region, ...size },
+      );
+      if ('error' in picked) return { status: 409, body: { error: picked.error } };
+      nodeId = picked.node.id;
+    } else if (!nodeId) {
+      nodeId = existing?.node_id ?? nodeForVm(vmId);
+    }
+    const vm = upsertVmRecord({
+      id: vmId,
+      name: name || vmId,
+      nodeId,
+      region,
+      project: projectName,
+      groupId: String(payload.group_id ?? ''),
+      labels: parseLabels(payload.labels),
+      ...size,
+      image: String(payload.image ?? '').slice(0, 128),
+    });
+    recordEvent('vm.created', 'vm', vmId, `VM ${vm.title} created in project ${projectName}.`);
+    const command = await dispatchCommand('vm.create', 'vm', vmId, nodeId, {
+      ...payload,
+      ...size,
+      region,
+      name: vm.title,
+      project: projectName,
+    });
+    return {
+      status: command.status === 'failed' ? 502 : 201,
+      body: { command, node_id: nodeId, vm },
+    };
+  }
+
+  app.post('/api/koto/v1/run', async (req: Request, res: Response) => {
+    const payload = (req.body ?? {}) as Record<string, unknown>;
+    const result = await createVm(String(payload.name ?? ''), payload);
+    res.status(result.status).json(result.body);
+  });
+  app.post('/api/koto/v1/vms', async (req: Request, res: Response) => {
+    const payload = (req.body ?? {}) as Record<string, unknown>;
+    const result = await createVm(String(payload.name ?? ''), payload);
+    res.status(result.status).json(result.body);
+  });
+  app.get('/api/koto/v1/ps', (req: Request, res: Response) => {
+    const selector = String(req.query.selector ?? '');
+    const project = String(req.query.project ?? '');
+    const vms = store.state.servers
+      .filter(
+        (vm) =>
+          (!project || (vm.project ?? 'default') === project) &&
+          matchesSelector(vm.labels ?? {}, selector),
+      )
+      .map((vm) => ({
+        id: vm.resource_id,
+        name: vm.title,
+        status: vm.status,
+        node_id: vm.node_id ?? '',
+        region: vm.region,
+        project: vm.project ?? 'default',
+        group_id: vm.group_id ?? '',
+        labels: vm.labels ?? {},
+        image: vm.image_title,
+        vcpus: vm.vcpus,
+        memory_megabytes: vm.memory_megabytes,
+        disk_gigabytes: vm.disk_gigabytes,
+        health: vm.health ?? 'Unknown',
+      }));
+    res.json({ vms, total: vms.length, revision: stateStore.revision() });
+  });
+  app.get('/api/koto/v1/vms/:id', (req: Request, res: Response) => {
+    const vm = findServer(String(req.params.id));
+    if (!vm) return res.status(404).json({ error: 'VM not found' });
+    const { nodes, nodeIdFor } = nodeSummaries();
+    const node = nodes.find((n) => n.id === nodeIdFor(vm));
+    res.json({
+      vm,
+      node: node ?? null,
+      commands: v1Store.state.commands
+        .filter((c) => c.target_id === vm.resource_id)
+        .slice(0, 20),
+      events: v1Store.state.events
+        .filter((e) => e.subject_id === vm.resource_id)
+        .slice(0, 50),
+      revision: stateStore.revision(),
+    });
+  });
+  for (const verb of ['start', 'stop', 'restart', 'pause', 'unpause', 'kill', 'logs', 'exec', 'console'] as const) {
+    app.post(`/api/koto/v1/vms/:id/${verb}`, async (req: Request, res: Response) => {
+      const vm = findServer(String(req.params.id));
+      const targetId = vm?.resource_id ?? String(req.params.id);
+      const payload = (req.body ?? {}) as Record<string, unknown>;
+      if (verb === 'exec' && !String(payload.command ?? '').trim()) {
+        return res.status(400).json({ error: 'command is required for exec.' });
+      }
+      const command = await dispatchCommand(
+        `vm.${verb}`,
+        'vm',
+        targetId,
+        nodeForVm(targetId),
+        payload,
+      );
+      res.status(command.status === 'failed' ? 502 : 200).json({ command, vm: vm ?? null });
+    });
+  }
+  const removeVm = async (req: Request, res: Response) => {
+    const gate = commandGate(
+      'vm.delete',
+      req.body?.confirm ?? req.query.confirm === 'true',
+    );
+    if (!gate.ok) return res.status(400).json({ error: gate.error });
+    const vm = findServer(String(req.params.id));
+    const targetId = vm?.resource_id ?? String(req.params.id);
+    const command = await dispatchCommand(
+      'vm.delete',
+      'vm',
+      targetId,
+      nodeForVm(targetId),
+      {},
+    );
+    // Force remove drops the Central record even if the node is gone.
+    if (command.status === 'failed' && (req.body?.force === true || req.query.force === 'true')) {
+      store.state.servers = store.state.servers.filter((x) => x.resource_id !== targetId);
+      store.save();
+      return res.json({ ok: true, forced: true, command });
+    }
+    res.status(command.status === 'failed' ? 502 : 200).json({ ok: command.status !== 'failed', command });
+  };
+  app.post('/api/koto/v1/vms/:id/rm', removeVm);
+  app.delete('/api/koto/v1/vms/:id', removeVm);
+
+  // Node cordon, drain, remove, and labels.
+  app.post('/api/koto/v1/nodes/:id/cordon', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    host.cordoned = req.body?.cordoned !== false;
+    if (!host.cordoned) host.draining = false;
+    recordEvent(host.cordoned ? 'node.cordoned' : 'node.uncordoned', 'node', host.id, `Node ${host.name} ${host.cordoned ? 'cordoned' : 'uncordoned'}.`);
+    v1Store.save();
+    res.json({ ok: true, node_id: host.id, cordoned: host.cordoned });
+  });
+  app.delete('/api/koto/v1/nodes/:id', (req: Request, res: Response) => {
+    const gate = commandGate('node.remove', req.body?.confirm ?? req.query.confirm === 'true');
+    if (!gate.ok) return res.status(400).json({ error: gate.error });
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    v1Store.state.linked_hosts = v1Store.state.linked_hosts.filter((h) => h.id !== host.id);
+    recordEvent('node.removed', 'node', host.id, `Node ${host.name} removed.`, 'warn');
+    v1Store.save();
+    res.json({ ok: true });
+  });
+  app.patch('/api/koto/v1/nodes/:id/labels', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    host.labels = parseLabels(req.body?.labels);
+    v1Store.save();
+    res.json({ ok: true, labels: host.labels });
+  });
+  app.patch('/api/koto/v1/vms/:id/labels', (req: Request, res: Response) => {
+    const vm = store.state.servers.find((s) => s.resource_id === req.params.id || s.name === req.params.id);
+    if (!vm) return res.status(404).json({ error: 'VM not found' });
+    vm.labels = parseLabels(req.body?.labels);
+    if (typeof req.body?.project === 'string') vm.project = req.body.project.slice(0, 64);
+    store.save();
+    res.json({ ok: true, labels: vm.labels, project: vm.project ?? 'default' });
+  });
+
 
   // =========================================================================
   // 2. Host Setup, System, Doctor, Firecracker & Jailer
@@ -369,6 +2151,7 @@ export function registerKotoV1Routes(app: Express) {
       kernels: v1Store.state.kernels,
       registries: v1Store.state.registries,
       build_cache: v1Store.state.build_cache,
+      builds: v1Store.state.image_builds.slice(0, 50),
     });
   });
 
@@ -436,6 +2219,9 @@ export function registerKotoV1Routes(app: Express) {
     } else if (action === 'rebuild') {
       img.verified = true;
       img.created_at = nowStr();
+    } else if (action === 'push') {
+      img.verified = true;
+      recordEvent('image.pushed', 'system', img.id, `Image ${img.ref} pushed to its registry.`);
     }
     v1Store.save();
     res.json(img);
@@ -730,6 +2516,7 @@ export function registerKotoV1Routes(app: Express) {
       policies: v1Store.state.network_policies,
       groups: v1Store.state.network_groups,
       ports: v1Store.state.published_ports,
+      port_forwards: v1Store.state.port_forwards,
       vms: store.state.servers.map((s) => ({ resource_id: s.resource_id, title: s.title, status: s.status })),
     });
   });
@@ -919,7 +2706,7 @@ export function registerKotoV1Routes(app: Express) {
     res.json({ ok: true });
   });
 
-  app.post('/api/koto/v1/groups', (req: Request, res: Response) => {
+  app.post('/api/koto/v1/network-groups', (req: Request, res: Response) => {
     const name = String(req.body?.name || '').trim();
     if (!name) {
       res.status(400).json({ error: 'Group name required' });
@@ -931,7 +2718,7 @@ export function registerKotoV1Routes(app: Express) {
     res.json(g);
   });
 
-  app.delete('/api/koto/v1/groups/:name', (req: Request, res: Response) => {
+  app.delete('/api/koto/v1/network-groups/:name', (req: Request, res: Response) => {
     v1Store.state.network_groups = v1Store.state.network_groups.filter((g) => g.name !== req.params.name);
     v1Store.save();
     res.json({ ok: true });
@@ -1161,7 +2948,78 @@ export function registerKotoV1Routes(app: Express) {
     res.json({ ok: true });
   });
 
-  app.post('/api/koto/v1/apply', (req: Request, res: Response) => {
+  app.post('/api/koto/v1/apply', async (req: Request, res: Response) => {
+    // Desired-state apply (k8s-like): upsert projects, groups, and VMs
+    // in one call. Idempotent: a repeat apply updates in place.
+    if (
+      Array.isArray(req.body?.projects) ||
+      Array.isArray(req.body?.groups) ||
+      Array.isArray(req.body?.vms)
+    ) {
+      const summary = { projects: [] as string[], groups: [] as string[], vms: [] as string[], commands: [] as string[] };
+      for (const raw of (req.body.projects ?? []) as Record<string, unknown>[]) {
+        const name = String(raw.name ?? '').trim().toLowerCase().slice(0, 64);
+        if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) continue;
+        let project = v1Store.state.projects.find((p) => p.name === name);
+        if (!project) {
+          project = {
+            id: `prj-${Date.now().toString(36)}-${summary.projects.length}`,
+            name,
+            labels: parseLabels(raw.labels),
+            quota: parseProjectQuota(raw.quota),
+            created_at: new Date().toISOString(),
+          };
+          v1Store.state.projects.push(project);
+        } else {
+          if (raw.labels !== undefined) project.labels = parseLabels(raw.labels);
+          if (raw.quota !== undefined) project.quota = parseProjectQuota(raw.quota);
+        }
+        summary.projects.push(name);
+      }
+      for (const raw of (req.body.groups ?? []) as Record<string, unknown>[]) {
+        const name = String(raw.name ?? '').trim().toLowerCase().slice(0, 64);
+        if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) continue;
+        const templateRaw = (raw.template ?? {}) as Record<string, unknown>;
+        const template = {
+          vcpus: Math.max(1, Number(templateRaw.vcpus ?? raw.vcpus ?? 2) || 2),
+          memory_megabytes: Math.max(256, Number(templateRaw.memory_megabytes ?? raw.memory_megabytes ?? 4096) || 4096),
+          disk_gigabytes: Math.max(1, Number(templateRaw.disk_gigabytes ?? raw.disk_gigabytes ?? 40) || 40),
+          image: String(templateRaw.image ?? raw.image ?? '').slice(0, 128),
+        };
+        let group = v1Store.state.vm_groups.find((g) => g.name === name);
+        if (!group) {
+          group = {
+            id: `grp-${Date.now().toString(36)}-${summary.groups.length}`,
+            name,
+            project: String(raw.project ?? 'default').slice(0, 64),
+            region: String(raw.region ?? (clusterMode() === 'single' ? 'local' : '')).slice(0, 64),
+            replicas: Math.max(0, Math.floor(Number(raw.replicas ?? 1) || 0)),
+            template,
+            labels: parseLabels(raw.labels),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          };
+          v1Store.state.vm_groups.push(group);
+        } else {
+          group.replicas = Math.max(0, Math.floor(Number(raw.replicas ?? group.replicas) || 0));
+          group.template = template;
+          if (raw.labels !== undefined) group.labels = parseLabels(raw.labels);
+          group.updated_at = new Date().toISOString();
+        }
+        summary.groups.push(name);
+      }
+      for (const raw of (req.body.vms ?? []) as Record<string, unknown>[]) {
+        const name = String(raw.name ?? '').trim();
+        if (!name) continue;
+        const result = await createVm(name, raw);
+        summary.vms.push(name);
+        const command = (result.body as { command?: { id: string } }).command;
+        if (command) summary.commands.push(command.id);
+      }
+      recordEvent('apply', 'system', 'central', `Apply upserted ${summary.projects.length} projects, ${summary.groups.length} groups, ${summary.vms.length} VMs.`);
+      v1Store.save();
+      return res.json({ ok: true, applied: summary, revision: stateStore.revision() });
+    }
     const action = String(req.body?.action || 'apply');
     let parsed: { name?: string; cpus?: number; memory_mib?: number; image?: string; kernel?: string } = {};
     try {
@@ -1941,6 +3799,827 @@ export function registerKotoV1Routes(app: Express) {
     }
     res.json({ ok: true, method, path: apiPath, status_code: 200, response: responsePayload });
   });
+
+
+  // =========================================================================
+  // 9. Deepen partials: direct verbs for wait, rename, attach, cp, stats,
+  // top, image build/save/load/search/history/manifest, commit, compose,
+  // port-forward, debug, supervisor, guest agent, metrics, node logs.
+  // =========================================================================
+  function ingestMetricList(
+    series: Record<string, ReturnType<typeof normalizeMetricSample>[]>,
+    raw: unknown,
+    source: string,
+    keyOf: (item: Record<string, unknown>) => string,
+  ) {
+    const items: Record<string, unknown>[] = Array.isArray(raw)
+      ? (raw as Record<string, unknown>[])
+      : raw && typeof raw === 'object'
+        ? Object.entries(raw as Record<string, unknown>).map(([k, v]) => ({
+            id: k,
+            ...((v ?? {}) as Record<string, unknown>),
+          }))
+        : [];
+    for (const item of items.slice(0, 500)) {
+      const key = keyOf(item);
+      const sample = normalizeMetricSample(item, source);
+      if (key && sample) {
+        appendMetricSample(
+          series as Record<string, NonNullable<ReturnType<typeof normalizeMetricSample>>[]>,
+          key,
+          sample,
+        );
+      }
+    }
+  }
+
+  // Heartbeat data: vm_metrics / node_metrics arrays (or maps) plus log
+  // lines. Retention caps at 720 samples per VM and per node.
+  function ingestHeartbeatData(host: LinkedHost, body: Record<string, unknown>) {
+    ingestMetricList(v1Store.state.vm_metrics, body.vm_metrics, 'heartbeat', (item) =>
+      String(item.vm_id ?? item.resource_id ?? item.id ?? item.name ?? ''),
+    );
+    const nodeMetricsRaw = body.node_metrics ?? body.metrics;
+    if (nodeMetricsRaw !== undefined) {
+      const raw = Array.isArray(nodeMetricsRaw) ? nodeMetricsRaw : [nodeMetricsRaw];
+      for (const item of raw.slice(0, 100)) {
+        const sample = normalizeMetricSample(item, 'heartbeat');
+        if (sample) appendMetricSample(v1Store.state.node_metrics, host.id, sample);
+      }
+    } else {
+      // Capacity in a plain heartbeat still gives node history.
+      const sample = normalizeMetricSample(body, 'heartbeat');
+      if (sample && (sample.memory_total_mib !== null || sample.cpu_percent !== null)) {
+        appendMetricSample(v1Store.state.node_metrics, host.id, sample);
+      }
+    }
+    const logRaw = body.logs ?? body.log_lines;
+    if (logRaw !== undefined) {
+      appendNodeLogs(v1Store.state.node_logs, host.id, normalizeNodeLogs(logRaw));
+    }
+  }
+
+  // Agent result hook: attach/debug sessions learn console_url and logs
+  // when the node acks after the session record exists.
+  function applyDeepenCommandResult(command: CommandRecord) {
+    const session = v1Store.state.console_sessions.find((x) => x.command_id === command.id);
+    if (session) {
+      session.command_status = command.status;
+      if (command.result?.console_url) session.console_url = command.result.console_url;
+      if (command.result?.logs !== undefined) session.logs = command.result.logs;
+      if (command.status === 'failed') {
+        session.status = 'closed';
+        session.closed_at = new Date().toISOString();
+      }
+    }
+    const build = v1Store.state.image_builds.find((x) => x.command_id === command.id);
+    if (build && command.status === 'failed' && build.status !== 'succeeded') {
+      build.status = 'failed';
+      build.updated_at = new Date().toISOString();
+    }
+  }
+
+  function vmOr404(req: Request, res: Response) {
+    const vm = findServer(String(req.params.id));
+    if (!vm) res.status(404).json({ error: 'VM not found' });
+    return vm ?? null;
+  }
+
+  function newConsoleSession(
+    vmId: string,
+    kind: ConsoleSessionRecord['kind'],
+    command: CommandRecord,
+  ): ConsoleSessionRecord {
+    const cfg = v1Store.state.vm_configs[vmId];
+    const session: ConsoleSessionRecord = {
+      id: `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      vm_id: vmId,
+      kind,
+      status: command.status === 'failed' ? 'closed' : 'open',
+      console_url:
+        command.result?.console_url ??
+        (typeof command.payload.console_url === 'string' ? command.payload.console_url : null),
+      logs: command.result?.logs ?? cfg?.logs?.slice(0, 20) ?? [],
+      command_id: command.id,
+      command_status: command.status,
+      created_at: new Date().toISOString(),
+      closed_at: command.status === 'failed' ? new Date().toISOString() : null,
+    };
+    v1Store.state.console_sessions.unshift(session);
+    v1Store.state.console_sessions = v1Store.state.console_sessions.slice(0, 500);
+    return session;
+  }
+
+  // wait: long-poll VM state. GET /vms/:id/wait?state=running&timeout=30
+  app.get('/api/koto/v1/vms/:id/wait', async (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const desired = String(req.query.state ?? req.query.status ?? '');
+    const timeoutRaw = Number(req.query.timeout ?? req.query.timeout_seconds ?? req.query.wait ?? 25);
+    const timeoutMs = Math.min(60_000, Math.max(0, (Number.isFinite(timeoutRaw) ? timeoutRaw : 25) * 1000));
+    const started = Date.now();
+    let closed = false;
+    req.on('close', () => { closed = true; });
+    for (;;) {
+      const current = findServer(vm.resource_id);
+      const status = current?.status ?? 'Deleted';
+      const matched = current ? vmStateMatches(status, desired) : vmStateMatches('stopped', desired);
+      const waited = Date.now() - started;
+      if (matched || waited >= timeoutMs || closed) {
+        if (!closed && !res.writableEnded) {
+          res.json({
+            ok: matched,
+            vm_id: vm.resource_id,
+            state: status,
+            status,
+            desired_state: desired || null,
+            matched,
+            timed_out: !matched,
+            waited_ms: waited,
+            vm: current ?? null,
+          });
+        }
+        return;
+      }
+      await new Promise((r) => setTimeout(r, Math.min(100, timeoutMs - waited)));
+    }
+  });
+
+  // rename: direct verb. Central record updates at once. Node command
+  // carries the new name to the daemon or agent queue.
+  app.post('/api/koto/v1/vms/:id/rename', async (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const name = String(req.body?.name ?? req.body?.title ?? '').trim().slice(0, 80);
+    if (!name) return res.status(400).json({ error: 'name is required for rename.' });
+    const clash = store.state.servers.find(
+      (s) => s.resource_id !== vm.resource_id && s.title.toLowerCase() === name.toLowerCase(),
+    );
+    if (clash) return res.status(409).json({ error: `VM name '${name}' is in use.` });
+    const oldName = vm.title;
+    vm.title = name;
+    vm.state_observed_at = nowStr();
+    const cfg = v1Store.state.vm_configs[vm.resource_id];
+    if (cfg) cfg.env_vars.KOTO_VM = name;
+    store.save();
+    const command = await dispatchCommand('vm.rename', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+      name,
+      old_name: oldName,
+    });
+    recordEvent('vm.renamed', 'vm', vm.resource_id, `VM ${oldName} renamed to ${name}.`);
+    v1Store.save();
+    res.json({ ok: true, vm, old_name: oldName, name, command });
+  });
+
+  // attach: console session record plus node dispatch.
+  app.post('/api/koto/v1/vms/:id/attach', async (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const command = await dispatchCommand('vm.attach', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+      ...(req.body ?? {}),
+    });
+    const session = newConsoleSession(vm.resource_id, 'attach', command);
+    recordEvent('vm.attached', 'vm', vm.resource_id, `Console attach session ${session.id} for ${vm.title}.`);
+    v1Store.save();
+    res.status(command.status === 'failed' ? 502 : 201).json({
+      ok: command.status !== 'failed',
+      session,
+      session_id: session.id,
+      console_url: session.console_url,
+      logs: session.logs,
+      command,
+    });
+  });
+  app.get('/api/koto/v1/vms/:id/attach', (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const sessions = v1Store.state.console_sessions.filter((x) => x.vm_id === vm.resource_id);
+    res.json({ sessions, total: sessions.length });
+  });
+  const closeSession = (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const session = v1Store.state.console_sessions.find(
+      (x) => x.id === req.params.sessionId && x.vm_id === vm.resource_id,
+    );
+    if (!session) return res.status(404).json({ error: 'Console session not found' });
+    session.status = 'closed';
+    session.closed_at = new Date().toISOString();
+    v1Store.save();
+    res.json({ ok: true, session });
+  };
+  app.post('/api/koto/v1/vms/:id/attach/:sessionId/close', closeSession);
+  app.delete('/api/koto/v1/vms/:id/attach/:sessionId', closeSession);
+
+  // debug shell: debug session plus node dispatch.
+  app.post('/api/koto/v1/vms/:id/debug', async (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const command = await dispatchCommand('vm.debug', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+      shell: String(req.body?.shell ?? '/bin/sh').slice(0, 128),
+      ...(req.body ?? {}),
+    });
+    const session = newConsoleSession(vm.resource_id, 'debug', command);
+    recordEvent('vm.debug', 'vm', vm.resource_id, `Debug shell session ${session.id} for ${vm.title}.`);
+    v1Store.save();
+    res.status(command.status === 'failed' ? 502 : 201).json({
+      ok: command.status !== 'failed',
+      session,
+      session_id: session.id,
+      console_url: session.console_url,
+      logs: session.logs,
+      shell: String(req.body?.shell ?? '/bin/sh'),
+      command,
+    });
+  });
+
+  // cp upload/download. Decoded content cap is 1 MiB.
+  app.post('/api/koto/v1/vms/:id/cp', async (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const parsed = parseCpRequest((req.body ?? {}) as Record<string, unknown>);
+    if (!parsed.ok) return res.status(parsed.status).json({ error: parsed.error });
+    const command = await dispatchCommand('vm.cp', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+      direction: parsed.direction,
+      path: parsed.path,
+      ...(parsed.direction === 'upload'
+        ? { content_base64: parsed.contentBase64, size_bytes: parsed.sizeBytes, sha256: parsed.sha256 }
+        : {}),
+    });
+    // Direct and failed commands do not keep file bytes in Central state.
+    // A pending agent command keeps bytes until the agent takes it.
+    if (command.status !== 'pending' && command.payload.content_base64) {
+      const { content_base64: _dropped, ...rest } = command.payload;
+      command.payload = rest;
+      v1Store.save();
+    }
+    const downloaded =
+      parsed.direction === 'download' ? (command.result?.content_base64 ?? '') : undefined;
+    res.status(command.status === 'failed' ? 502 : 200).json({
+      ok: command.status !== 'failed',
+      direction: parsed.direction,
+      path: parsed.path,
+      size_bytes: parsed.direction === 'upload' ? parsed.sizeBytes : Buffer.from(downloaded ?? '', 'base64').length,
+      sha256: parsed.sha256 || null,
+      max_bytes: CP_MAX_BYTES,
+      ...(downloaded !== undefined ? { content_base64: downloaded } : {}),
+      command,
+    });
+  });
+
+  // stats from stored metric samples. POST ingests one sample (node or
+  // full auth). GET returns latest sample or allocation fallback.
+  app.get('/api/koto/v1/vms/:id/stats', (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const samples = v1Store.state.vm_metrics[vm.resource_id] ?? [];
+    res.json({ stats: statsFromSample(vm, samples), latest: samples[samples.length - 1] ?? null });
+  });
+  app.post('/api/koto/v1/vms/:id/stats', (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    if (getAuthorizedScope(req) !== 'full') {
+      const host = v1Store.state.linked_hosts.find((h) => h.id === nodeForVm(vm.resource_id));
+      if (!host || !requireNodeToken(req, res, host)) return;
+    }
+    const sample = normalizeMetricSample(req.body?.sample ?? req.body, 'stats');
+    if (!sample) return res.status(400).json({ error: 'A metric sample with numeric fields is required.' });
+    appendMetricSample(v1Store.state.vm_metrics, vm.resource_id, sample);
+    v1Store.save();
+    const samples = v1Store.state.vm_metrics[vm.resource_id];
+    res.status(201).json({ ok: true, stats: statsFromSample(vm, samples), sample });
+  });
+
+  // top: node dispatch. Processes come from the node result when present.
+  app.post('/api/koto/v1/vms/:id/top', async (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const command = await dispatchCommand('vm.top', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+      ...(req.body ?? {}),
+    });
+    const cfg = v1Store.state.vm_configs[vm.resource_id];
+    const fallback = vm.status === 'Running'
+      ? [
+          { pid: 1, user: 'root', cpu: '0.1%', mem: '4.2M', command: '/koto-init --vsock-port 5000' },
+          { pid: cfg?.pid ?? 94, user: 'app', cpu: '2.4%', mem: '148.0M', command: '/usr/local/bin/server' },
+        ]
+      : [];
+    const processes = Array.isArray(command.result?.processes) ? command.result.processes : fallback;
+    res.status(command.status === 'failed' ? 502 : 200).json({
+      ok: command.status !== 'failed',
+      vm_id: vm.resource_id,
+      processes,
+      stats: statsFromSample(vm, v1Store.state.vm_metrics[vm.resource_id] ?? []),
+      command,
+    });
+  });
+
+  // guest agent state, direct read.
+  app.get('/api/koto/v1/vms/:id/agent', (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const cfg = v1Store.ensureVmConfig(vm.resource_id, vm.title, vm.vcpus, vm.memory_megabytes, vm.status);
+    const samples = v1Store.state.vm_metrics[vm.resource_id] ?? [];
+    res.json({
+      vm_id: vm.resource_id,
+      status: vm.status,
+      agent: {
+        ...cfg.agent,
+        connected: cfg.agent.connected && vm.status === 'Running',
+      },
+      vsock: cfg.vsock,
+      last_sample_at: samples[samples.length - 1]?.ts ?? null,
+      sessions: v1Store.state.console_sessions.filter((x) => x.vm_id === vm.resource_id && x.status === 'open').length,
+    });
+  });
+
+  // commit: direct verb. Creates the image record and dispatches.
+  app.post('/api/koto/v1/vms/:id/commit', async (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const ref = String(req.body?.ref ?? req.body?.image_ref ?? `local/${vm.title}:snapshot`).trim().slice(0, 256);
+    if (!ref) return res.status(400).json({ error: 'ref is required for commit.' });
+    const command = await dispatchCommand('vm.commit', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+      ref,
+      message: String(req.body?.message ?? '').slice(0, 512),
+    });
+    const image = {
+      id: `img-commit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      ref: ref.includes(':') ? ref : `${ref}:latest`,
+      tag: ref.split(':').pop() || 'latest',
+      offering: vm.image_offering || 'custom',
+      architecture: 'x86_64',
+      rootfs_format: (req.body?.rootfs_format === 'squashfs' ? 'squashfs' : 'ext4') as 'ext4' | 'squashfs',
+      rootfs_size_mib: Math.max(64, vm.disk_gigabytes * 128),
+      compressed_size_mib: Math.max(32, vm.disk_gigabytes * 64),
+      digest: `sha256:commit${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`,
+      channel: 'candidate' as const,
+      verified: command.status === 'acked',
+      mounted: false,
+      mount_path: null,
+      layers: ['sha256:committed-rootfs'],
+      labels: { source_vm: vm.resource_id, ...(req.body?.message ? { message: String(req.body.message).slice(0, 128) } : {}) },
+      annotations: {},
+      created_at: nowStr(),
+    };
+    v1Store.state.images.unshift(image);
+    recordEvent('image.committed', 'vm', vm.resource_id, `VM ${vm.title} committed to ${image.ref}.`);
+    v1Store.save();
+    res.status(201).json({ ok: true, image, command });
+  });
+
+  // Metrics history per VM and per node. Retention cap is 720 samples.
+  app.get('/api/koto/v1/vms/:id/metrics/history', (req: Request, res: Response) => {
+    const vm = vmOr404(req, res);
+    if (!vm) return;
+    const limit = Math.min(720, Math.max(1, Number(req.query.limit ?? 720) || 720));
+    const all = v1Store.state.vm_metrics[vm.resource_id] ?? [];
+    res.json({ vm_id: vm.resource_id, samples: all.slice(-limit), total: all.length, retention: 720 });
+  });
+  app.get('/api/koto/v1/nodes/:id/metrics/history', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    const all = v1Store.state.node_metrics[String(req.params.id)] ?? [];
+    if (!host && !all.length) return res.status(404).json({ error: 'Node not found' });
+    const limit = Math.min(720, Math.max(1, Number(req.query.limit ?? 720) || 720));
+    res.json({ node_id: req.params.id, samples: all.slice(-limit), total: all.length, retention: 720 });
+  });
+
+  // Node logs: agent push with node auth, operator read.
+  app.post('/api/koto/v1/nodes/:id/logs', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    if (!requireNodeToken(req, res, host)) return;
+    const lines = normalizeNodeLogs(req.body?.logs ?? req.body?.lines ?? req.body);
+    if (!lines.length) return res.status(400).json({ error: 'logs list with message fields is required.' });
+    const all = appendNodeLogs(v1Store.state.node_logs, host.id, lines);
+    touchNodeSeen(host);
+    v1Store.save();
+    res.status(201).json({ ok: true, accepted: lines.length, total: all.length });
+  });
+  app.get('/api/koto/v1/nodes/:id/logs', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    const all = v1Store.state.node_logs[String(req.params.id)] ?? [];
+    if (!host && !all.length) return res.status(404).json({ error: 'Node not found' });
+    const level = String(req.query.level ?? '').toUpperCase();
+    const q = String(req.query.q ?? '').toLowerCase();
+    const limit = Math.min(1000, Math.max(1, Number(req.query.limit ?? 200) || 200));
+    const filtered = all.filter(
+      (l) => (!level || l.level === level) && (!q || `${l.source} ${l.message}`.toLowerCase().includes(q)),
+    );
+    res.json({ node_id: req.params.id, logs: filtered.slice(-limit), total: filtered.length });
+  });
+
+  // Image build with progress events. Steps advance on a timer. The
+  // terminal step creates or updates the image record.
+  function finishBuild(build: ImageBuildRecord) {
+    const slug = (build.ref.split('/').pop() || 'custom').split(':')[0].replace(/[^a-z0-9-]/gi, '-').toLowerCase();
+    let image = v1Store.state.images.find((i) => i.ref === build.ref);
+    if (!image) {
+      image = {
+        id: `img-${slug}-${build.tag}-${Date.now().toString(36).slice(-4)}`,
+        ref: build.ref,
+        tag: build.tag,
+        offering: slug,
+        architecture: 'x86_64',
+        rootfs_format: build.rootfs_format,
+        rootfs_size_mib: build.size_mib,
+        compressed_size_mib: Math.max(16, Math.round(build.size_mib / 3)),
+        digest: `sha256:${Math.random().toString(16).slice(2, 14)}${Math.random().toString(16).slice(2, 14)}`,
+        channel: 'candidate',
+        verified: true,
+        mounted: false,
+        mount_path: null,
+        layers: ['sha256:oci-base-layer', 'sha256:koto-rootfs-convert'],
+        labels: { source: 'koto-build', build_id: build.id },
+        annotations: {},
+        created_at: nowStr(),
+      };
+      v1Store.state.images.unshift(image);
+    } else {
+      image.rootfs_format = build.rootfs_format;
+      image.rootfs_size_mib = build.size_mib;
+      image.verified = true;
+      image.created_at = nowStr();
+      image.labels = { ...image.labels, source: 'koto-build', build_id: build.id };
+    }
+    build.image_id = image.id;
+    recordEvent('image.built', 'system', image.id, `Image ${build.ref} built (${build.id}).`);
+  }
+  function scheduleBuild(build: ImageBuildRecord) {
+    const stepMs = Math.max(1, Number(process.env.KOTO_BUILD_STEP_MS ?? 300) || 300);
+    const tick = () => {
+      const current = v1Store.state.image_builds.find((b) => b.id === build.id);
+      if (!current || current.status === 'failed') return;
+      const terminal = advanceImageBuild(current);
+      if (terminal && current.status === 'succeeded') finishBuild(current);
+      v1Store.save();
+      if (!terminal) {
+        const timer = setTimeout(tick, stepMs);
+        timer.unref?.();
+      }
+    };
+    const timer = setTimeout(tick, stepMs);
+    timer.unref?.();
+  }
+  app.post('/api/koto/v1/images/build', async (req: Request, res: Response) => {
+    const ref = String(req.body?.ref ?? req.body?.tag ?? req.body?.name ?? '').trim().slice(0, 256);
+    if (!ref) return res.status(400).json({ error: 'ref (image tag) is required for build.' });
+    const build = newImageBuild({
+      id: `build-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      ref,
+      context: String(req.body?.context ?? '.'),
+      dockerfile: String(req.body?.dockerfile ?? ''),
+      rootfs_format: String(req.body?.rootfs_format ?? 'ext4'),
+      size_mib: Number(req.body?.size_mib ?? 256),
+    });
+    v1Store.state.image_builds.unshift(build);
+    v1Store.state.image_builds = v1Store.state.image_builds.slice(0, 200);
+    // Dispatch to a node when one is named or a connected node exists.
+    // Central progress steps run in all cases, so empty state still works.
+    const nodeId = String(req.body?.node_id ?? nodeForVm(''));
+    if (nodeId && v1Store.state.linked_hosts.some((h) => h.id === nodeId)) {
+      const command = await dispatchCommand('image.build', 'node', build.id, nodeId, {
+        ref: build.ref,
+        context: build.context,
+        rootfs_format: build.rootfs_format,
+        size_mib: build.size_mib,
+      });
+      build.command_id = command.id;
+      if (command.status === 'failed') build.status = 'failed';
+    }
+    recordEvent('image.build_started', 'system', build.id, `Build started for ${build.ref}.`);
+    v1Store.save();
+    if (build.status !== 'failed') scheduleBuild(build);
+    res.status(201).json({ ok: true, build, build_id: build.id, events_url: `/api/koto/v1/images/builds/${build.id}/events` });
+  });
+  app.get('/api/koto/v1/images/builds', (_req: Request, res: Response) => {
+    res.json({ builds: v1Store.state.image_builds.slice(0, 100), total: v1Store.state.image_builds.length });
+  });
+  app.get('/api/koto/v1/images/builds/:id', (req: Request, res: Response) => {
+    const build = v1Store.state.image_builds.find((b) => b.id === req.params.id);
+    if (!build) return res.status(404).json({ error: 'Build not found' });
+    res.json({ build });
+  });
+  // Build events: list, or long-poll with ?since=<seq>&wait=<seconds>.
+  app.get('/api/koto/v1/images/builds/:id/events', async (req: Request, res: Response) => {
+    const build = v1Store.state.image_builds.find((b) => b.id === req.params.id);
+    if (!build) return res.status(404).json({ error: 'Build not found' });
+    const since = Math.max(0, Number(req.query.since ?? 0) || 0);
+    const waitRaw = Number(req.query.wait ?? req.query.timeout ?? 0);
+    const waitMs = Math.min(25_000, Math.max(0, (Number.isFinite(waitRaw) ? waitRaw : 0) * 1000));
+    const started = Date.now();
+    let closed = false;
+    req.on('close', () => { closed = true; });
+    for (;;) {
+      const current = v1Store.state.image_builds.find((b) => b.id === req.params.id) ?? build;
+      const events = current.events.filter((e) => e.seq > since);
+      const terminal = current.status === 'succeeded' || current.status === 'failed';
+      if (events.length || terminal || Date.now() - started >= waitMs || closed) {
+        if (!closed && !res.writableEnded) {
+          res.json({
+            build_id: current.id,
+            status: current.status,
+            progress: current.progress,
+            steps: current.steps,
+            image_id: current.image_id,
+            events,
+            next_since: current.events.length ? current.events[current.events.length - 1].seq : since,
+          });
+        }
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  });
+
+  function imageOr404(req: Request, res: Response) {
+    const img = v1Store.state.images.find((i) => i.id === req.params.id || i.ref === req.params.id);
+    if (!img) res.status(404).json({ error: 'Image not found' });
+    return img ?? null;
+  }
+  app.get('/api/koto/v1/images/search', (req: Request, res: Response) => {
+    const q = String(req.query.q ?? req.query.query ?? '');
+    const images = searchImages(v1Store.state.images, q);
+    res.json({ q, images, total: images.length });
+  });
+  app.get('/api/koto/v1/images/:id/history', (req: Request, res: Response) => {
+    const img = imageOr404(req, res);
+    if (!img) return;
+    res.json({ image_id: img.id, ref: img.ref, history: imageHistory(img, v1Store.state.image_builds) });
+  });
+  app.get('/api/koto/v1/images/:id/manifest', (req: Request, res: Response) => {
+    const img = imageOr404(req, res);
+    if (!img) return;
+    res.json({ image_id: img.id, manifest: imageManifest(img) });
+  });
+  // save/export bundle. Load accepts the same bundle shape.
+  app.post('/api/koto/v1/images/:id/save', (req: Request, res: Response) => {
+    const img = imageOr404(req, res);
+    if (!img) return;
+    const bundle = {
+      format: 'koto-image-bundle/v1',
+      saved_at: nowStr(),
+      image: img,
+      manifest: imageManifest(img),
+      history: imageHistory(img, v1Store.state.image_builds),
+    };
+    const text = JSON.stringify(bundle, null, 2) + '\n';
+    recordEvent('image.saved', 'system', img.id, `Image ${img.ref} saved to a bundle.`);
+    v1Store.save();
+    res.json({
+      ok: true,
+      filename: `${img.id}-bundle.json`,
+      bundle,
+      content_base64: Buffer.from(text, 'utf8').toString('base64'),
+      size_bytes: Buffer.byteLength(text),
+    });
+  });
+  app.post('/api/koto/v1/images/load', (req: Request, res: Response) => {
+    let raw: Record<string, unknown> = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof raw.content_base64 === 'string' && raw.content_base64) {
+      try {
+        raw = JSON.parse(Buffer.from(raw.content_base64, 'base64').toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return res.status(400).json({ error: 'content_base64 does not hold a JSON image bundle.' });
+      }
+    }
+    const source = ((raw.bundle as Record<string, unknown>)?.image ?? raw.image ?? raw) as Record<string, unknown>;
+    const ref = String(source.ref ?? raw.ref ?? '').trim().slice(0, 256);
+    if (!ref) return res.status(400).json({ error: 'Image bundle with a ref is required for load.' });
+    const slug = (ref.split('/').pop() || 'custom').split(':')[0].replace(/[^a-z0-9-]/gi, '-').toLowerCase();
+    const existing = v1Store.state.images.find((i) => i.ref === ref || (source.digest && i.digest === source.digest));
+    const fields = {
+      ref: ref.includes(':') ? ref : `${ref}:latest`,
+      tag: String(source.tag ?? ref.split(':').pop() ?? 'latest'),
+      offering: String(source.offering ?? slug),
+      architecture: String(source.architecture ?? 'x86_64'),
+      rootfs_format: (source.rootfs_format === 'squashfs' ? 'squashfs' : 'ext4') as 'ext4' | 'squashfs',
+      rootfs_size_mib: Math.max(16, Number(source.rootfs_size_mib ?? 256) || 256),
+      compressed_size_mib: Math.max(8, Number(source.compressed_size_mib ?? 92) || 92),
+      digest: String(source.digest ?? `sha256:load${Date.now().toString(16)}`),
+      channel: (['stable', 'candidate', 'deprecated'].includes(String(source.channel)) ? String(source.channel) : 'candidate') as 'stable' | 'candidate' | 'deprecated',
+      verified: source.verified !== false,
+      mounted: false,
+      mount_path: null,
+      layers: Array.isArray(source.layers) ? (source.layers as string[]).map(String).slice(0, 100) : ['sha256:loaded-rootfs'],
+      labels: { ...((source.labels ?? {}) as Record<string, string>), source: 'koto-load' },
+      annotations: ((source.annotations ?? {}) as Record<string, string>),
+      created_at: String(source.created_at ?? nowStr()),
+    };
+    let image;
+    if (existing) {
+      Object.assign(existing, fields);
+      image = existing;
+    } else {
+      image = { id: `img-${slug}-${fields.tag}-${Date.now().toString(36).slice(-4)}`, ...fields };
+      v1Store.state.images.unshift(image);
+    }
+    recordEvent('image.loaded', 'system', image.id, `Image ${image.ref} loaded from a bundle.`);
+    v1Store.save();
+    res.status(existing ? 200 : 201).json({ ok: true, image, created: !existing });
+  });
+
+  // Compose up/down with stored project state.
+  app.get('/api/koto/v1/compose', (_req: Request, res: Response) => {
+    res.json({ projects: v1Store.state.compose_projects, total: v1Store.state.compose_projects.length });
+  });
+  app.get('/api/koto/v1/compose/:name', (req: Request, res: Response) => {
+    const project = v1Store.state.compose_projects.find((x) => x.name === req.params.name);
+    if (!project) return res.status(404).json({ error: 'Compose project not found' });
+    res.json({ project });
+  });
+  app.post('/api/koto/v1/compose/up', async (req: Request, res: Response) => {
+    const name = String(req.body?.name ?? req.body?.project ?? 'default').trim().toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 48) || 'default';
+    const services = parseComposeServices((req.body ?? {}) as Record<string, unknown>);
+    if (!services.length) {
+      return res.status(400).json({ error: 'services list, services map, or compose manifest is required.' });
+    }
+    let project = v1Store.state.compose_projects.find((x) => x.name === name);
+    if (!project) {
+      project = {
+        name,
+        status: 'down',
+        services: [],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        last_action: '',
+      } satisfies ComposeProjectRecord;
+      v1Store.state.compose_projects.unshift(project);
+    }
+    const commands: string[] = [];
+    for (const svc of services) {
+      const vmIds: string[] = [];
+      for (let i = 1; i <= svc.replicas; i += 1) {
+        const vmName = `${name}-${svc.name}-${i}`.slice(0, 80);
+        const result = await createVm(vmName, {
+          name: vmName,
+          image: svc.image,
+          vcpus: svc.vcpus,
+          memory_megabytes: svc.memory_megabytes,
+          disk_gigabytes: svc.disk_gigabytes,
+          project: name,
+          region: String(req.body?.region ?? ''),
+          labels: { 'koto.io/compose-project': name, 'koto.io/compose-service': svc.name },
+        });
+        vmIds.push(vmName);
+        const cmd = (result.body as { command?: { id: string } }).command;
+        if (cmd) commands.push(cmd.id);
+      }
+      svc.vm_ids = vmIds;
+      svc.status = svc.replicas > 0 ? 'up' : 'down';
+    }
+    project.services = services;
+    project.status = services.every((x) => x.status === 'up') ? 'up' : 'partial';
+    project.last_action = 'up';
+    project.updated_at = new Date().toISOString();
+    recordEvent('compose.up', 'system', name, `Compose project ${name} up with ${services.length} services.`);
+    v1Store.save();
+    res.status(201).json({ ok: true, project, commands });
+  });
+  const composeDown = async (req: Request, res: Response) => {
+    const name = String(req.body?.name ?? req.body?.project ?? req.params.name ?? 'default')
+      .trim().toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 48) || 'default';
+    const project = v1Store.state.compose_projects.find((x) => x.name === name);
+    if (!project) return res.status(404).json({ error: 'Compose project not found' });
+    const remove = req.body?.remove !== false;
+    const commands: string[] = [];
+    for (const svc of project.services) {
+      for (const vmId of svc.vm_ids) {
+        const command = await dispatchCommand(
+          remove ? 'vm.delete' : 'vm.stop',
+          'vm',
+          vmId,
+          nodeForVm(vmId),
+          { compose_project: name, compose_service: svc.name },
+        );
+        commands.push(command.id);
+      }
+      svc.status = 'down';
+    }
+    project.status = 'down';
+    project.last_action = 'down';
+    project.updated_at = new Date().toISOString();
+    recordEvent('compose.down', 'system', name, `Compose project ${name} down.`);
+    v1Store.save();
+    res.json({ ok: true, project, commands });
+  };
+  app.post('/api/koto/v1/compose/down', composeDown);
+  app.delete('/api/koto/v1/compose/:name', composeDown);
+
+  // Port-forward records. Distinct from published ports: a forward binds
+  // a local address and relays to a target host and remote port.
+  app.get('/api/koto/v1/port-forwards', (req: Request, res: Response) => {
+    const vmId = String(req.query.vm_id ?? '');
+    const forwards = v1Store.state.port_forwards.filter((f) => !vmId || f.vm_id === vmId);
+    res.json({ port_forwards: forwards, total: forwards.length });
+  });
+  app.post('/api/koto/v1/port-forwards', async (req: Request, res: Response) => {
+    const vm = findServer(String(req.body?.vm_id ?? ''));
+    if (!vm) return res.status(404).json({ error: 'VM not found' });
+    const localPort = Number(req.body?.local_port ?? req.body?.host_port);
+    const remotePort = Number(req.body?.remote_port ?? req.body?.guest_port);
+    const bind = String(req.body?.bind_address ?? req.body?.host_ip ?? '127.0.0.1').slice(0, 64);
+    const protocol = req.body?.protocol === 'udp' ? 'udp' : 'tcp';
+    if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535 ||
+        !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+      return res.status(400).json({ error: 'local_port and remote_port must be 1-65535.' });
+    }
+    const clash = v1Store.state.port_forwards.find(
+      (f) => f.status === 'active' && f.bind_address === bind && f.local_port === localPort && f.protocol === protocol,
+    );
+    if (clash) return res.status(409).json({ error: `Port forward ${bind}:${localPort}/${protocol} is active.` });
+    const command = await dispatchCommand('vm.port-forward', 'vm', vm.resource_id, nodeForVm(vm.resource_id), {
+      bind_address: bind,
+      local_port: localPort,
+      target_host: String(req.body?.target_host ?? vm.public_ipv4 ?? '127.0.0.1'),
+      remote_port: remotePort,
+      protocol,
+    });
+    const forward = {
+      id: `pf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      vm_id: vm.resource_id,
+      node_id: nodeForVm(vm.resource_id),
+      bind_address: bind,
+      local_port: localPort,
+      target_host: String(req.body?.target_host ?? vm.public_ipv4 ?? '127.0.0.1').slice(0, 256),
+      remote_port: remotePort,
+      protocol: protocol as 'tcp' | 'udp',
+      status: (command.status === 'failed' ? 'closed' : 'active') as 'active' | 'closed',
+      command_id: command.id,
+      created_at: new Date().toISOString(),
+      closed_at: command.status === 'failed' ? new Date().toISOString() : null,
+    };
+    v1Store.state.port_forwards.unshift(forward);
+    recordEvent('port_forward.created', 'vm', vm.resource_id, `Port forward ${bind}:${localPort} -> ${forward.target_host}:${remotePort}/${protocol}.`);
+    v1Store.save();
+    res.status(command.status === 'failed' ? 502 : 201).json({ ok: command.status !== 'failed', port_forward: forward, command });
+  });
+  const closeForward = (req: Request, res: Response) => {
+    const forward = v1Store.state.port_forwards.find((f) => f.id === req.params.id);
+    if (!forward) return res.status(404).json({ error: 'Port forward not found' });
+    forward.status = 'closed';
+    forward.closed_at = new Date().toISOString();
+    recordEvent('port_forward.closed', 'vm', forward.vm_id, `Port forward ${forward.id} closed.`);
+    v1Store.save();
+    res.json({ ok: true, port_forward: forward });
+  };
+  app.delete('/api/koto/v1/port-forwards/:id', closeForward);
+  app.post('/api/koto/v1/port-forwards/:id/close', closeForward);
+
+  // Supervisor status and actions. Syncs with host daemon status.
+  function supervisorView() {
+    const sup = v1Store.state.supervisor;
+    sup.status = v1Store.state.host.daemon_status;
+    return {
+      ...sup,
+      hostname: v1Store.state.host.hostname,
+      uptime_seconds: v1Store.state.host.uptime_seconds,
+      jailer_status: v1Store.state.host.jailer_status,
+      nodes: v1Store.state.linked_hosts.length,
+      vms: store.state.servers.length,
+      running_vms: store.state.servers.filter((x) => x.status === 'Running').length,
+      actions: ['start', 'stop', 'restart', 'reload', 'status'],
+    };
+  }
+  app.get('/api/koto/v1/host/supervisor', (_req: Request, res: Response) => {
+    res.json({ supervisor: supervisorView() });
+  });
+  const supervisorAction = (req: Request, res: Response) => {
+    const action = String(req.params.action ?? req.body?.action ?? 'status').toLowerCase();
+    if (!['start', 'stop', 'restart', 'reload', 'status'].includes(action)) {
+      return res.status(400).json({ error: 'action must be start, stop, restart, reload, or status.' });
+    }
+    const sup = v1Store.state.supervisor;
+    const host = v1Store.state.host;
+    if (action === 'start' || action === 'restart' || action === 'reload') {
+      host.daemon_status = 'Running';
+      sup.pid = sup.pid ?? 1200;
+      if (action === 'restart') {
+        sup.restarts += 1;
+        host.uptime_seconds = 1;
+      }
+    } else if (action === 'stop') {
+      host.daemon_status = 'Stopped';
+      sup.pid = null;
+    }
+    sup.status = host.daemon_status;
+    sup.last_action = action;
+    sup.updated_at = new Date().toISOString();
+    sup.log.unshift({ ts: sup.updated_at, action, detail: `Supervisor ${action}: daemon ${host.daemon_status}.` });
+    sup.log = sup.log.slice(0, 100);
+    host.system_logs.unshift({
+      ts: nowStr(),
+      source: 'supervisor',
+      level: 'INFO',
+      message: `koto supervisor ${action}: daemon ${host.daemon_status}`,
+    });
+    recordEvent('supervisor.action', 'system', 'supervisor', `Supervisor ${action}: daemon ${host.daemon_status}.`);
+    v1Store.save();
+    res.json({ ok: true, action, supervisor: supervisorView() });
+  };
+  app.post('/api/koto/v1/host/supervisor', supervisorAction);
+  app.post('/api/koto/v1/host/supervisor/:action', supervisorAction);
+
 
   // Also ensure create_server in central.api aligns plan catalog references cleanly
   void PLAN_CATALOG;

@@ -15,6 +15,7 @@ import ServerNetworkOptions from '@/components/servers/ServerNetworkOptions.vue'
 import ServerSummary from '@/components/servers/ServerSummary.vue'
 import SpendingLimitNotice from '@/components/servers/SpendingLimitNotice.vue'
 import SSHKeysField from '@/components/servers/SSHKeysField.vue'
+import { kotoApi, type NodeSummary } from '@/api/kotoV1'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { useServerCreation } from '@/composables/useServerCreation'
 import { features } from '@/lib/features'
@@ -126,6 +127,38 @@ const isCreationMoving = computed(
 )
 // The button fades out after a request stops, so it keeps the last moving status.
 const movingStatus = ref<ActionStatus['status'] | null>(null)
+// Scheduler preview: Central picks a connected node in the region with
+// enough free capacity. The create call still runs the real placement.
+const scheduledNode = ref<NodeSummary | null>(null)
+const scheduleError = ref('')
+watch(
+	[selectedRegion, composedConfig, summary],
+	async () => {
+		scheduledNode.value = null
+		scheduleError.value = ''
+		const region = selectedRegion.value
+		if (!region) return
+		const size = composedConfig.value
+			? {
+					vcpus: composedConfig.value.vcpus,
+					memory_megabytes: composedConfig.value.memory_gb * 1024,
+					disk_gigabytes: composedConfig.value.disk_gb,
+				}
+			: null
+		if (!size) return
+		try {
+			const data = await kotoApi<{ node: NodeSummary }>('/schedule', {
+				method: 'POST',
+				body: { region, ...size },
+			})
+			scheduledNode.value = data.node
+		} catch (e) {
+			scheduleError.value = e instanceof Error ? e.message : 'No node can take this VM.'
+		}
+	},
+	{ immediate: true },
+)
+
 watch(
 	() => action.value?.status ?? null,
 	(status) => {
@@ -151,6 +184,18 @@ watch(
 				</p>
 
 				<div v-else class="space-y-8">
+					<Alert
+						v-if="scheduledNode"
+						theme="green"
+						:title="`Scheduler node: ${scheduledNode.name}`"
+						:description="`${scheduledNode.region_display_name} · ${scheduledNode.vm_count} VMs · ${scheduledNode.status}`"
+					/>
+					<Alert
+						v-else-if="scheduleError"
+						theme="orange"
+						title="No scheduler node yet"
+						:description="scheduleError"
+					/>
 					<Alert
 						v-if="paymentMethodRequired"
 						title="Add a payment method to create servers"

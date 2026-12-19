@@ -16,6 +16,8 @@ const newTokenLabel = ref('koto-cli-workstation')
 const newTokenScope = ref<'full' | 'sync' | 'read'>('full')
 const creatingToken = ref(false)
 const revealedTokens = ref<Record<string, boolean>>({})
+// Full tokens live in memory only, from the create or rotate response.
+const createdTokens = ref<Record<string, string>>({})
 
 const addHostOpen = ref(false)
 const hostName = ref('')
@@ -24,6 +26,7 @@ const hostToken = ref('')
 const addingHost = ref(false)
 const verifyingId = ref<string | null>(null)
 const revealedHostTokens = ref<Record<string, boolean>>({})
+const createdHostTokens = ref<Record<string, string>>({})
 
 const selectedTokenForSnippet = ref<string>('')
 
@@ -34,9 +37,6 @@ async function load() {
 		const res = await kotoApi<PairingState>('/pairing')
 		state.value = res
 		centralUrlInput.value = res.central_url_override || ''
-		if (res.tokens.length && !selectedTokenForSnippet.value) {
-			selectedTokenForSnippet.value = res.tokens[0].token
-		}
 	} catch (e) {
 		error.value = e instanceof Error ? e.message : 'Failed to load pairing state'
 	} finally {
@@ -50,28 +50,21 @@ const effectiveCentralUrl = computed(
 	() => state.value?.central_url || window.location.origin,
 )
 
-const activeToken = computed(
-	() =>
-		state.value?.tokens.find((t) => t.token === selectedTokenForSnippet.value) ??
-		state.value?.tokens[0] ??
-		null,
-)
-
 const cliCommandSnippet = computed(() => {
 	const url = effectiveCentralUrl.value
-	const tok = activeToken.value?.token || '<generate-a-central-token>'
+	const tok = selectedTokenForSnippet.value || '<generate-a-central-token>'
 	return `koto login --central ${url} --token ${tok}`
 })
 
 const envSnippet = computed(() => {
 	const url = effectiveCentralUrl.value
-	const tok = activeToken.value?.token || '<generate-a-central-token>'
+	const tok = selectedTokenForSnippet.value || '<generate-a-central-token>'
 	return `export KOTO_CENTRAL_URL="${url}"\nexport KOTO_CENTRAL_TOKEN="${tok}"`
 })
 
 const credentialsJsonSnippet = computed(() => {
 	const url = effectiveCentralUrl.value
-	const tok = activeToken.value?.token || '<generate-a-central-token>'
+	const tok = selectedTokenForSnippet.value || '<generate-a-central-token>'
 	return JSON.stringify({ url, secret: tok }, null, 2)
 })
 
@@ -107,8 +100,9 @@ async function generateCentralToken() {
 			method: 'POST',
 			body: { label: newTokenLabel.value.trim() || 'koto CLI', scope: newTokenScope.value },
 		})
+		if (created.token) createdTokens.value[created.id] = created.token
 		revealedTokens.value[created.id] = true
-		selectedTokenForSnippet.value = created.token
+		selectedTokenForSnippet.value = created.token ?? ''
 		newTokenOpen.value = false
 		newTokenLabel.value = 'koto-cli-workstation'
 		await load()
@@ -141,6 +135,7 @@ async function addHost() {
 				token: hostToken.value.trim() || undefined,
 			},
 		})
+		if (h.token) createdHostTokens.value[h.id] = h.token
 		revealedHostTokens.value[h.id] = true
 		addHostOpen.value = false
 		hostName.value = ''
@@ -176,9 +171,10 @@ async function verifyHost(host: LinkedHost) {
 
 async function rotateHostToken(host: LinkedHost) {
 	try {
-		await kotoApi(`/pairing/hosts/${encodeURIComponent(host.id)}/rotate-token`, {
+		const rotated = await kotoApi<LinkedHost>(`/pairing/hosts/${encodeURIComponent(host.id)}/rotate-token`, {
 			method: 'POST',
 		})
+		if (rotated.token) createdHostTokens.value[host.id] = rotated.token
 		revealedHostTokens.value[host.id] = true
 		await load()
 		successToast('Host daemon token rotated')
@@ -309,7 +305,7 @@ defineExpose({ openNewToken: () => (newTokenOpen.value = true), openAddHost: () 
 								<Badge :label="tok.scope" theme="blue" />
 							</td>
 							<td class="px-3.5 py-2.5 font-mono text-xs text-ink-gray-7">
-								{{ revealedTokens[tok.id] ? tok.token : tok.token_preview }}
+								{{ revealedTokens[tok.id] && createdTokens[tok.id] ? createdTokens[tok.id] : tok.token_preview }}
 							</td>
 							<td class="px-3.5 py-2.5 font-mono text-xs text-ink-gray-5">
 								{{ tok.last_used_at || 'Never' }}
@@ -320,7 +316,8 @@ defineExpose({ openNewToken: () => (newTokenOpen.value = true), openAddHost: () 
 										size="sm"
 										variant="ghost"
 										:icon="revealedTokens[tok.id] ? 'lucide-eye-off' : 'lucide-eye'"
-										:aria-label="revealedTokens[tok.id] ? 'Hide token' : 'Reveal token'"
+										v-if="createdTokens[tok.id]"
+									:aria-label="revealedTokens[tok.id] ? 'Hide token' : 'Reveal token'"
 										@click="revealedTokens[tok.id] = !revealedTokens[tok.id]"
 									/>
 									<Button
@@ -328,7 +325,8 @@ defineExpose({ openNewToken: () => (newTokenOpen.value = true), openAddHost: () 
 										variant="ghost"
 										icon="lucide-copy"
 										aria-label="Copy token"
-										@click="copyText(tok.token, 'Central token')"
+										v-if="createdTokens[tok.id]"
+									@click="copyText(createdTokens[tok.id], 'Central token')"
 									/>
 									<Button
 										size="sm"
@@ -424,7 +422,7 @@ defineExpose({ openNewToken: () => (newTokenOpen.value = true), openAddHost: () 
 						<div class="min-w-0">
 							<span class="text-ink-gray-5">Host Daemon Token: </span>
 							<span class="font-mono text-ink-gray-8">
-								{{ revealedHostTokens[host.id] ? host.token : host.token_preview }}
+								{{ revealedHostTokens[host.id] && createdHostTokens[host.id] ? createdHostTokens[host.id] : host.token_preview }}
 							</span>
 						</div>
 						<div class="flex items-center gap-1">
@@ -439,7 +437,7 @@ defineExpose({ openNewToken: () => (newTokenOpen.value = true), openAddHost: () 
 								variant="ghost"
 								icon-left="lucide-copy"
 								label="Copy Host Start Env"
-								@click="copyText(`KOTO_HOST_TOKEN=${host.token} KOTO_CENTRAL_URL=${effectiveCentralUrl} koto system start`, 'Host startup command')"
+								@click="copyText(`KOTO_HOST_TOKEN=${createdHostTokens[host.id] || '<rotate-token-to-reveal>'} KOTO_CENTRAL_URL=${effectiveCentralUrl} koto system start`, 'Host startup command')"
 							/>
 						</div>
 					</div>

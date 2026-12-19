@@ -1,6 +1,18 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
+import { stateStore, V1_STATE_KEY } from './stateStore.ts';
+import type { NodeCapacity } from './nodes.ts';
+import type { ClusterMode, CommandRecord, EventRecord, ProjectRecord, VmGroupRecord } from './cluster.ts';
+import type { JoinTokenRecord } from './agent.ts';
+import {
+  defaultSupervisor,
+  type ComposeProjectRecord,
+  type ConsoleSessionRecord,
+  type ImageBuildRecord,
+  type MetricSample,
+  type NodeLogRecord,
+  type PortForwardRecord,
+  type SupervisorRecord,
+} from './deepen.ts';
 
 export interface CentralTokenRecord {
   id: string;
@@ -16,11 +28,27 @@ export interface LinkedHostRecord {
   id: string;
   name: string;
   url: string;
+  // Direct nodes keep the daemon token Central sends. Agent nodes keep
+  // no plaintext: token is '' and token_hash holds the SHA-256 hash of
+  // the long-life node token the agent presents to Central.
   token: string;
+  token_hash?: string;
   token_preview: string;
   mode: 'local' | 'remote';
-  transport: 'http' | 'https' | 'wireguard';
-  status: 'Connected' | 'Unreachable' | 'Pending';
+  // 'agent' = node dials out and long-polls. 'direct' (and legacy
+  // http/https/wireguard values) = Central dials the node IP.
+  transport: 'http' | 'https' | 'wireguard' | 'agent' | 'direct';
+  last_seen_at?: string | null;
+  link?: string;
+  status: 'Connected' | 'Stale' | 'Unreachable' | 'Pending';
+  region?: string;
+  ip?: string;
+  port?: number;
+  labels?: Record<string, string>;
+  capacity?: NodeCapacity;
+  last_heartbeat_at?: string | null;
+  cordoned?: boolean;
+  draining?: boolean;
   firecracker_version: string;
   kernel_version: string;
   arch: string;
@@ -311,9 +339,23 @@ export interface KotoV1State {
   checkpoints: CheckpointRecord[];
   presets: PresetRecord[];
   vm_configs: Record<string, VmExtendedConfig>;
+  mode: ClusterMode;
+  projects: ProjectRecord[];
+  vm_groups: VmGroupRecord[];
+  events: EventRecord[];
+  commands: CommandRecord[];
+  join_tokens: JoinTokenRecord[];
+  // Deepen-partials records. All default to empty for old state files.
+  console_sessions: ConsoleSessionRecord[];
+  image_builds: ImageBuildRecord[];
+  compose_projects: ComposeProjectRecord[];
+  port_forwards: PortForwardRecord[];
+  vm_metrics: Record<string, MetricSample[]>;
+  node_metrics: Record<string, MetricSample[]>;
+  node_logs: Record<string, NodeLogRecord[]>;
+  supervisor: SupervisorRecord;
 }
 
-const V1_STATE_FILE = path.resolve(process.cwd(), '.koto-central-v1-state.json');
 
 export function generateOpaqueToken(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(24).toString('base64url')}`;
@@ -442,6 +484,58 @@ export function createDefaultVmConfig(
       { ts: now, source: 'serial', level: 'INFO', message: `[    0.142] /koto-init started; vsock guest agent listening on CID ${100 + num}:5000` },
       { ts: now, source: 'guest', level: 'INFO', message: `Health check passed for ${title}` },
     ],
+  };
+}
+
+// Empty state is the default. Sample hosts, tokens, images, and VMs load
+// only with KOTO_CENTRAL_SEED=1.
+function createV1EmptyState(): KotoV1State {
+  const seed = createV1SeedState();
+  return {
+    ...seed,
+    central_tokens: [],
+    linked_hosts: [],
+    host: {
+      ...seed.host,
+      initialized: false,
+      daemon_status: 'Stopped',
+      hostname: '',
+      uptime_seconds: 0,
+      cpu_cores: 0,
+      memory_total_mib: 0,
+      memory_used_mib: 0,
+      disk_usage: { images_mib: 0, volumes_mib: 0, snapshots_mib: 0, logs_mib: 0, build_cache_mib: 0 },
+      doctor_checks: [],
+      system_logs: [],
+    },
+    images: [],
+    kernels: [],
+    registries: [],
+    build_cache: { total_mib: 0, entries: 0, last_pruned: null },
+    volumes: [],
+    networks: [],
+    tap_devices: [],
+    bridges: [],
+    network_policies: [],
+    network_groups: [],
+    published_ports: [],
+    checkpoints: [],
+    presets: [],
+    vm_configs: {},
+    mode: 'multi',
+    projects: [],
+    vm_groups: [],
+    events: [],
+    commands: [],
+    join_tokens: [],
+    console_sessions: [],
+    image_builds: [],
+    compose_projects: [],
+    port_forwards: [],
+    vm_metrics: {},
+    node_metrics: {},
+    node_logs: {},
+    supervisor: defaultSupervisor(),
   };
 }
 
@@ -765,6 +859,20 @@ function createV1SeedState(): KotoV1State {
       'vm-002': createDefaultVmConfig('vm-002', 'db-blr-01', 4, 16384, 'Running'),
       'vm-003': createDefaultVmConfig('vm-003', 'worker-fra-01', 2, 2048, 'Stopped'),
     },
+    mode: 'multi',
+    projects: [],
+    vm_groups: [],
+    events: [],
+    commands: [],
+    join_tokens: [],
+    console_sessions: [],
+    image_builds: [],
+    compose_projects: [],
+    port_forwards: [],
+    vm_metrics: {},
+    node_metrics: {},
+    node_logs: {},
+    supervisor: { ...defaultSupervisor(), status: 'Running', pid: 1200 },
   };
 }
 
@@ -776,26 +884,32 @@ class KotoV1Store {
   }
 
   private load(): KotoV1State {
-    try {
-      if (fs.existsSync(V1_STATE_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(V1_STATE_FILE, 'utf8')) as KotoV1State;
-        if (parsed && parsed.host && Array.isArray(parsed.images)) return parsed;
-      }
-    } catch {
-      // ignore corrupt file
+    const parsed = stateStore.load<KotoV1State>(V1_STATE_KEY);
+    if (parsed && parsed.host && Array.isArray(parsed.images)) {
+      parsed.mode = parsed.mode === 'single' ? 'single' : 'multi';
+      parsed.projects ??= [];
+      parsed.vm_groups ??= [];
+      parsed.events ??= [];
+      parsed.commands ??= [];
+      parsed.join_tokens ??= [];
+      parsed.console_sessions ??= [];
+      parsed.image_builds ??= [];
+      parsed.compose_projects ??= [];
+      parsed.port_forwards ??= [];
+      parsed.vm_metrics ??= {};
+      parsed.node_metrics ??= {};
+      parsed.node_logs ??= {};
+      parsed.supervisor ??= defaultSupervisor();
+      return parsed;
     }
-    const fresh = createV1SeedState();
+    const fresh = process.env.KOTO_CENTRAL_SEED === '1' ? createV1SeedState() : createV1EmptyState();
     this.save(fresh);
     return fresh;
   }
 
   save(next?: KotoV1State) {
     if (next) this.state = next;
-    try {
-      fs.writeFileSync(V1_STATE_FILE, JSON.stringify(this.state, null, 2), 'utf8');
-    } catch {
-      // ignore write errors
-    }
+    stateStore.save(V1_STATE_KEY, this.state);
   }
 
   ensureVmConfig(resourceId: string, title: string, vcpus = 2, memMib = 4096, status = 'Running'): VmExtendedConfig {

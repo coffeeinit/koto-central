@@ -57,6 +57,37 @@ image: ghcr.io/coffeeinit/koto-ubuntu:24.04
 kernel: vmlinux-6.6.58`)
 const diffOutput = ref('')
 const applyBusy = ref(false)
+const composeName = ref('shop')
+const composeServices = ref('[{"name":"web","image":"ghcr.io/coffeeinit/koto-ubuntu:24.04","replicas":1,"vcpus":1,"memory_megabytes":1024}]')
+const composeProjects = ref<any[]>([])
+const composeBusy = ref(false)
+async function loadCompose() {
+	try {
+		const res = await kotoApi<{ projects: any[] }>('/compose')
+		composeProjects.value = res.projects ?? []
+	} catch {
+		composeProjects.value = []
+	}
+}
+async function runCompose(action: 'up' | 'down') {
+	composeBusy.value = true
+	try {
+		const body: Record<string, unknown> = { name: composeName.value.trim() }
+		if (action === 'up') {
+			const text = composeServices.value.trim()
+			body.services = text.startsWith('[') || text.startsWith('{') ? JSON.parse(text) : undefined
+			if (!body.services) body.manifest = text
+		}
+		const res = await kotoApi<any>(`/compose/${action}`, { method: 'POST', body })
+		await loadCompose()
+		await reloadServers()
+		successToast(`Compose ${res.project.name} is ${res.project.status}`)
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : `Compose ${action} failed`)
+	} finally {
+		composeBusy.value = false
+	}
+}
 
 async function load() {
 	loading.value = true
@@ -71,7 +102,7 @@ async function load() {
 	}
 }
 
-onMounted(load)
+onMounted(() => { void load(); void loadCompose() })
 
 const vmOptions = computed(() =>
 	servers.value.map((s) => ({
@@ -236,6 +267,29 @@ async function runDeclarative(action: 'diff' | 'apply' | 'delete') {
 								/>
 							</div>
 						</div>
+					</div>
+				</SettingsSection>
+
+				<SettingsSection
+					title="Compose Projects"
+					description="Compose up creates service VMs. Compose down stops or removes them. Central stores project state."
+				>
+					<div class="space-y-3 rounded-5 border border-outline-gray-1 bg-surface-base p-4">
+						<div class="grid gap-2 sm:grid-cols-[1fr_auto_auto]">
+							<TextInput v-model="composeName" placeholder="Project name" />
+							<Button size="sm" variant="solid" label="Compose Up" :loading="composeBusy" @click="runCompose('up')" />
+							<Button size="sm" variant="outline" theme="red" label="Compose Down" :loading="composeBusy" @click="runCompose('down')" />
+						</div>
+						<Textarea v-model="composeServices" :rows="3" class="font-mono text-xs" placeholder='[{"name":"web","image":"ubuntu:24.04","replicas":1}]' />
+						<div v-if="composeProjects.length" class="space-y-2">
+							<div v-for="proj in composeProjects" :key="proj.name" class="flex flex-wrap items-center gap-2 text-p-sm">
+								<span class="font-mono font-medium">{{ proj.name }}</span>
+								<Badge :label="proj.status" :theme="proj.status === 'up' ? 'green' : proj.status === 'partial' ? 'orange' : 'gray'" />
+								<span class="font-mono text-xs text-ink-gray-6">{{ proj.services.map((x: any) => x.name + ' x' + x.replicas + ' (' + x.vm_ids.join(', ') + ')').join(' · ') }}</span>
+								<Button size="sm" variant="ghost" label="Down" @click="composeName = proj.name; runCompose('down')" />
+							</div>
+						</div>
+						<p v-else class="text-p-sm text-ink-gray-6">No compose projects yet.</p>
 					</div>
 				</SettingsSection>
 

@@ -3,15 +3,20 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
+  adminAuthState,
+  authRateLimit,
   clearSessionCookie,
   getAuthorizedIdentity,
+  getAuthorizedScope,
   getSessionFromRequest,
   hashSecret,
   isAuthConfigured,
   isSafeHttpUrl,
+  isScopeAllowed,
   isSetupAvailable,
   requireCookieOriginProtection,
   setSessionCookie,
+  verifyAdminLogin,
   verifyKotoSecret,
 } from './server/kotoAuth.ts';
 import { registerKotoV1Routes } from './server/kotoV1Routes.ts';
@@ -977,33 +982,14 @@ async function startServer() {
   });
 
   // Bridge endpoints so `coffeeinit/koto` CLI (local or remote) can inspect or push live VM state
-  app.get('/api/koto/v1/vms', (req: Request, res: Response) => {
-    if (!checkCliToken(req)) {
+  app.post('/api/koto/v1/sync', requireCookieOriginProtection, (req: Request, res: Response) => {
+    const scope = getAuthorizedScope(req);
+    if (!scope || !checkCliToken(req)) {
       res.status(401).json({ error: 'Unauthorized: invalid bearer token' });
       return;
     }
-    res.json({
-      team: store.state.team.name,
-      vms: store.state.servers.map((s) => ({
-        id: s.resource_id,
-        atlas_vm_id: s.atlas_vm_id,
-        title: s.title,
-        region: s.region,
-        status: s.status,
-        vcpus: s.vcpus,
-        memory_mib: s.memory_megabytes,
-        disk_gb: s.disk_gigabytes,
-        ipv4: s.public_ipv4,
-        ipv6: s.ipv6_address,
-        kernel_id: s.kernel_id,
-        image: s.image_title,
-      })),
-    });
-  });
-
-  app.post('/api/koto/v1/sync', (req: Request, res: Response) => {
-    if (!checkCliToken(req)) {
-      res.status(401).json({ error: 'Unauthorized: invalid bearer token' });
+    if (!isScopeAllowed(scope, req.method, req.path)) {
+      res.status(403).json({ error: `Token scope '${scope}' cannot sync VM state.` });
       return;
     }
     const body = (req.body || {}) as {
@@ -1099,8 +1085,14 @@ async function startServer() {
 
   // Interactive test web console for "Open Console" button
   app.get('/console/:id', (req: Request, res: Response) => {
+    if (!getAuthorizedIdentity(req)) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
     const s = findServer(String(req.params.id));
-    const title = s?.title || String(req.params.id);
+    const escapeHtml = (value: string) =>
+      value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+    const title = escapeHtml(s?.title || String(req.params.id));
     res.setHeader('Content-Type', 'text/html');
     res.send(`<!doctype html>
 <html><head><title>Koto Console — ${title}</title>
@@ -1122,7 +1114,7 @@ document.getElementById('f').onsubmit = (e) => {
   if (!cmd) return;
   out.textContent += '\\n$ ' + cmd + '\\n';
   if (cmd.startsWith('uname')) out.textContent += 'Linux ${title} 6.6.58-fc #1 SMP x86_64 GNU/Linux\\n';
-  else if (cmd.startsWith('ip')) out.textContent += 'eth0: inet ${s?.public_ipv4 || '172.24.0.10/24'}\\n';
+  else if (cmd.startsWith('ip')) out.textContent += 'eth0: inet ${escapeHtml(s?.public_ipv4 || '172.24.0.10/24')}\\n';
   else if (cmd.startsWith('ps')) out.textContent += 'PID 1 /koto-init --vsock-port 5000\\nPID 94 /usr/local/bin/app\\n';
   else out.textContent += '[koto-init] executed: ' + cmd + '\\n';
   document.getElementById('c').value = '';
@@ -1141,112 +1133,109 @@ document.getElementById('f').onsubmit = (e) => {
       detected_url: detectedUrl,
       configured: isAuthConfigured(),
       setup_available: isSetupAvailable(),
+      username: adminAuthState().username,
+      must_change_password: adminAuthState().must_change_password,
+      default_credentials: adminAuthState().default_credentials,
+      auth_source: adminAuthState().source,
       csrf_token: session ? 'koto-session' : null,
     });
   });
 
-  app.post('/api/koto/auth/setup', (req: Request, res: Response) => {
-    if (!isSetupAvailable()) {
-      res.status(409).json({
-        error: 'Koto Cloud secret is already configured. Sign in with your URL and secret.',
-      });
-      return;
-    }
-    const rawUrl = String(req.body?.url || detectCentralUrl(req)).trim();
-    const secret = String(req.body?.secret || '').trim();
-    const check = isSafeHttpUrl(rawUrl);
-    if (!check.valid || !check.normalized || !check.parsed) {
-      res.status(400).json({ error: check.reason || 'Valid Koto URL is required.' });
-      return;
-    }
-    if (secret.length < 6) {
-      res.status(400).json({ error: 'Secret must be at least 6 characters.' });
-      return;
-    }
-
-    const detected = detectCentralUrl(req);
-    v1Store.state.auth_url = check.normalized;
-    v1Store.state.auth_secret_hash = hashSecret(secret);
-    if (check.normalized !== detected) {
-      // If user entered a remote/local daemon URL directly, keep central pairing aware of it
-      const existingHost = v1Store.state.linked_hosts.find((h) => h.url === check.normalized);
-      if (!existingHost) {
-        const isLocal = ['127.0.0.1', 'localhost', '::1'].includes(check.parsed.hostname);
-        v1Store.state.linked_hosts.unshift({
-          id: `host-${Date.now().toString(36)}`,
-          name: check.parsed.hostname,
-          url: check.normalized,
-          token: secret,
-          token_preview: `${secret.slice(0, 6)}••••`,
-          mode: isLocal ? 'local' : 'remote',
-          transport: check.parsed.protocol === 'https:' ? 'https' : 'http',
-          status: 'Pending',
-          firecracker_version: 'v1.19.0-dev',
-          kernel_version: '6.8.0-49-generic',
-          arch: 'x86_64',
-          kvm_available: true,
-          last_sync_at: null,
-          last_check_error: null,
-        });
-      }
-    }
-    v1Store.save();
-
-    if (!store.state.users['koto-operator']) {
-      store.state.users['koto-operator'] = {
-        user: 'koto-operator',
-        full_name: 'Koto Operator',
-        user_image: null,
-        email: '',
-      };
-      store.save();
-    }
-
-    setSessionCookie(req, res, 'koto-operator', check.normalized);
-    res.json({
-      ok: true,
-      user: 'koto-operator',
-      url: check.normalized,
-      csrf_token: 'koto-session',
+  // First setup is replaced by default admin login. This route stays
+  // as a clear 410 so old clients get a useful error, not a dead end.
+  app.post('/api/koto/auth/setup', (_req: Request, res: Response) => {
+    res.status(410).json({
+      error: 'Setup is not needed. Sign in as admin and change the password.',
     });
   });
 
-  app.post('/api/koto/auth/login', (req: Request, res: Response) => {
+  app.post('/api/koto/auth/login', authRateLimit, (req: Request, res: Response) => {
     const rawUrl = String(req.body?.url || detectCentralUrl(req)).trim();
-    const secret = String(req.body?.secret || '').trim();
     const check = isSafeHttpUrl(rawUrl);
     if (!check.valid || !check.normalized) {
       res.status(400).json({ error: check.reason || 'Valid Koto URL is required.' });
       return;
     }
-    const verified = verifyKotoSecret(secret);
-    if (!verified.valid) {
-      res.status(401).json({ error: 'Invalid Koto URL or secret.' });
+    const username = String(req.body?.username ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    const secret = String(req.body?.secret ?? '').trim();
+    let userId = '';
+    if (username || password) {
+      if (!verifyAdminLogin(username, password)) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+      userId = adminAuthState().username;
+    } else if (secret) {
+      // Token sign-in stays for CLI pairing payloads.
+      const verified = verifyKotoSecret(secret);
+      if (!verified.valid) {
+        res.status(401).json({ error: 'Invalid token.' });
+        return;
+      }
+      userId = adminAuthState().username;
+    } else {
+      res.status(400).json({ error: 'Username and password are required.' });
       return;
     }
-
     v1Store.state.auth_url = check.normalized;
     v1Store.save();
-
-    const userId = 'koto-operator';
     if (!store.state.users[userId]) {
       store.state.users[userId] = {
         user: userId,
-        full_name: 'Koto Operator',
+        full_name: 'Koto Admin',
         user_image: null,
         email: '',
       };
       store.save();
     }
-
     setSessionCookie(req, res, userId, check.normalized);
+    const state = adminAuthState();
     res.json({
       ok: true,
       user: userId,
       url: check.normalized,
-      csrf_token: 'koto-session',
+      must_change_password: state.must_change_password,
+      default_credentials: state.default_credentials,
     });
   });
+
+  app.post(
+    '/api/koto/auth/change-password',
+    requireCookieOriginProtection,
+    (req: Request, res: Response) => {
+      const session = getSessionFromRequest(req);
+      const bearerScope = getAuthorizedScope(req);
+      if (!session && bearerScope !== 'full') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const state = adminAuthState();
+      if (state.source === 'env') {
+        res.status(409).json({
+          error: 'Password comes from KOTO_ADMIN_PASSWORD. Change it in the environment.',
+        });
+        return;
+      }
+      const current = String(req.body?.current_password ?? '');
+      const next = String(req.body?.new_password ?? '');
+      if (!verifyAdminLogin(state.username, current)) {
+        res.status(401).json({ error: 'Current password is wrong.' });
+        return;
+      }
+      if (next.length < 8) {
+        res.status(400).json({ error: 'New password needs 8 characters or more.' });
+        return;
+      }
+      if (next === 'admin') {
+        res.status(400).json({ error: 'New password must differ from the default.' });
+        return;
+      }
+      v1Store.state.auth_secret_hash = hashSecret(next);
+      v1Store.save();
+      res.json({ ok: true, must_change_password: false });
+    },
+  );
 
   app.post('/api/koto/auth/logout', requireCookieOriginProtection, (req: Request, res: Response) => {
     clearSessionCookie(req, res);

@@ -7,6 +7,9 @@ export interface AuthSessionState {
 	detected_url: string
 	configured: boolean
 	setup_available: boolean
+	username?: string
+	must_change_password?: boolean
+	default_credentials?: boolean
 	csrf_token: string | null
 }
 
@@ -17,6 +20,8 @@ const detectedUrl = ref<string>(
 )
 const configured = ref<boolean>(true)
 const setupAvailable = ref<boolean>(false)
+const mustChangePassword = ref<boolean>(false)
+const defaultCredentials = ref<boolean>(false)
 const sessionHydrated = ref<boolean>(false)
 
 let pendingHydration: Promise<AuthSessionState> | null = null
@@ -28,6 +33,8 @@ export function useAuth() {
 		detectedUrl: readonly(detectedUrl),
 		configured: readonly(configured),
 		setupAvailable: readonly(setupAvailable),
+		mustChangePassword: readonly(mustChangePassword),
+		defaultCredentials: readonly(defaultCredentials),
 		sessionHydrated: readonly(sessionHydrated),
 		isLoggedIn: computed(() => currentUser.value !== null),
 		isGuest: computed(() => currentUser.value === null),
@@ -48,6 +55,8 @@ export async function ensureSessionHydrated(
 			detected_url: detectedUrl.value,
 			configured: configured.value,
 			setup_available: setupAvailable.value,
+			must_change_password: mustChangePassword.value,
+			default_credentials: defaultCredentials.value,
 			csrf_token: window.csrf_token ?? null,
 		}
 	}
@@ -64,6 +73,8 @@ export async function ensureSessionHydrated(
 			detectedUrl.value = data.detected_url || window.location.origin
 			configured.value = Boolean(data.configured)
 			setupAvailable.value = Boolean(data.setup_available)
+			mustChangePassword.value = Boolean(data.must_change_password)
+			defaultCredentials.value = Boolean(data.default_credentials)
 
 			if (data.signed_in && data.user) {
 				window.user = data.user

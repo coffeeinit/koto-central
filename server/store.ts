@@ -1,5 +1,4 @@
-import fs from 'fs';
-import path from 'path';
+import { CENTRAL_STATE_KEY, stateStore } from './stateStore.ts';
 
 export interface FirewallRule {
   protocol: 'any' | 'tcp' | 'udp' | 'icmp';
@@ -19,6 +18,11 @@ export interface StoredServer {
   title: string;
   team: string;
   region: string;
+  node_id?: string;
+  project?: string;
+  group_id?: string;
+  labels?: Record<string, string>;
+  health?: 'Healthy' | 'Unhealthy' | 'Unknown';
   status: 'Running' | 'Stopped' | 'Paused';
   sleep_state: string;
   plan: string;
@@ -152,7 +156,8 @@ export interface CentralTestState {
   activity: StoredActivity[];
 }
 
-export const DEV_CODE = '123456';
+// Sample data loads only with KOTO_CENTRAL_SEED=1. Empty state is default.
+export const SEED_ENABLED = process.env.KOTO_CENTRAL_SEED === '1';
 export const TEAM_NAME = 'acme-labs';
 export const TEAM_LABEL = 'Acme Labs';
 
@@ -350,7 +355,6 @@ export const PLAN_CATALOG = [
   },
 ];
 
-const STATE_FILE = path.resolve(process.cwd(), '.koto-central-test-state.json');
 
 const DEFAULT_FIREWALL: FirewallRules = {
   inbound: [
@@ -361,6 +365,31 @@ const DEFAULT_FIREWALL: FirewallRules = {
   ],
   outbound: [{ protocol: 'any', ports: '', cidrs: ['0.0.0.0/0', '::/0'] }],
 };
+
+function createEmptyState(): CentralTestState {
+  return {
+    codes: {},
+    users: {},
+    team: {
+      name: TEAM_NAME,
+      label: TEAM_LABEL,
+      logo: null,
+      owner: '',
+      role: 'Owner',
+      members: 0,
+      created: new Date().toISOString().slice(0, 10),
+      onboarding: [],
+      status: 'Active',
+    },
+    members: [],
+    servers: [],
+    snapshots: [],
+    sshKeys: [],
+    firewallRulesets: [],
+    wireguardDevices: [],
+    activity: [],
+  };
+}
 
 function createSeedState(): CentralTestState {
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -630,26 +659,16 @@ class Store {
   }
 
   private load(): CentralTestState {
-    try {
-      if (fs.existsSync(STATE_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as CentralTestState;
-        if (parsed && Array.isArray(parsed.servers)) return parsed;
-      }
-    } catch {
-      // ignore corrupt file
-    }
-    const fresh = createSeedState();
+    const parsed = stateStore.load<CentralTestState>(CENTRAL_STATE_KEY);
+    if (parsed && Array.isArray(parsed.servers)) return parsed;
+    const fresh = SEED_ENABLED ? createSeedState() : createEmptyState();
     this.save(fresh);
     return fresh;
   }
 
   save(next?: CentralTestState) {
     if (next) this.state = next;
-    try {
-      fs.writeFileSync(STATE_FILE, JSON.stringify(this.state, null, 2), 'utf8');
-    } catch {
-      // ignore
-    }
+    stateStore.save(CENTRAL_STATE_KEY, this.state);
   }
 
   addActivity(entry: Omit<StoredActivity, 'id' | 'occurred_at'>) {

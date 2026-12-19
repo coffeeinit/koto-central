@@ -31,8 +31,7 @@ const routes = [
 		// Emailed invitation link, open to guests and signed-in users.
 		path: '/join/:token',
 		name: 'JoinTeam',
-		component: () => import('@/pages/team/JoinTeamPage.vue'),
-		meta: { public: true, allowSignedIn: true },
+		redirect: '/login',
 	},
 	{
 		path: '/onboarding/site',
@@ -56,17 +55,50 @@ const routes = [
 		path: '/',
 		component: () => import('@/layouts/AppShell.vue'),
 		children: [
-			{ path: '', redirect: '/servers' },
+			{ path: '', redirect: '/overview' },
+			{ path: 'home', redirect: '/overview' },
 			{
-				path: 'home',
-				name: 'Home',
-				component: () => import('@/pages/home/HomePage.vue'),
-				meta: { title: 'Home' },
+				path: 'overview',
+				name: 'Overview',
+				component: () => import('@/pages/cluster/OverviewPage.vue'),
+				meta: { title: 'Overview' },
 			},
 			{
+				path: 'groups',
+				name: 'Groups',
+				component: () => import('@/pages/cluster/GroupsPage.vue'),
+				meta: { title: 'VM Groups' },
+			},
+			{
+				path: 'projects',
+				name: 'Projects',
+				component: () => import('@/pages/cluster/ProjectsPage.vue'),
+				meta: { title: 'Projects' },
+			},
+			{
+				path: 'events',
+				name: 'Events',
+				component: () => import('@/pages/cluster/EventsPage.vue'),
+				meta: { title: 'Events & Commands' },
+			},
+			{
+				path: 'cluster-settings',
+				name: 'ClusterSettings',
+				component: () => import('@/pages/cluster/ClusterSettingsPage.vue'),
+				meta: { title: 'Cluster Settings' },
+			},
+			{
+				// Servers now means nodes: machines grouped by region. VMs have
+				// their own flat list page because one node holds many VMs.
 				path: 'servers',
 				name: 'Servers',
-				component: () => import('@/pages/servers/ServersPage.vue'),
+				component: () => import('@/pages/servers/NodesPage.vue'),
+				meta: { title: 'Nodes' },
+			},
+			{
+				path: 'vms',
+				name: 'VirtualMachines',
+				component: () => import('@/pages/servers/VmsPage.vue'),
 				meta: { title: 'Virtual Machines' },
 			},
 			{
@@ -122,13 +154,13 @@ const routes = [
 				path: 'host',
 				name: 'Host',
 				component: () => import('@/pages/koto/HostSystemPage.vue'),
-				meta: { title: 'Host & System' },
+				meta: { title: 'System / About' },
 			},
 			{
 				path: 'link',
 				name: 'CentralLink',
 				component: () => import('@/pages/koto/CentralLinkPage.vue'),
-				meta: { title: 'Central & CLI Link' },
+				meta: { title: 'Tokens & Pairing' },
 			},
 			{
 				path: 'servers/new',
@@ -137,7 +169,7 @@ const routes = [
 				meta: { title: 'New VM' },
 			},
 			{
-				path: 'servers/:id/:tab(firecracker|storage|networking|access|snapshots|activity|settings)?',
+				path: 'servers/:id/:tab(overview|console|logs|metrics|snapshots|network|events|settings|firecracker|storage|networking|access|activity)?',
 				name: 'Server',
 				component: () => import('@/pages/servers/ServerPage.vue'),
 				meta: { title: 'Virtual Machines' },
@@ -157,60 +189,37 @@ const routes = [
 			{
 				path: 'billing',
 				name: 'Billing',
-				component: () => import('@/pages/billing/BillingOverviewPage.vue'),
-				meta: { title: 'Billing' },
+				redirect: '/overview',
 			},
 			{
 				path: 'billing/subscriptions',
 				name: 'BillingSubscriptions',
-				component: () => import('@/pages/billing/BillingSubscriptionsPage.vue'),
-				meta: { title: 'Subscriptions' },
+				redirect: '/overview',
 			},
 			{
 				path: 'billing/invoices',
 				name: 'BillingInvoices',
-				component: () => import('@/pages/billing/BillingInvoicesPage.vue'),
-				meta: { title: 'Invoices' },
+				redirect: '/overview',
 			},
 			{
 				path: 'billing/payments',
 				name: 'BillingPayments',
-				component: () => import('@/pages/billing/BillingPaymentsPage.vue'),
-				meta: { title: 'Payments' },
+				redirect: '/overview',
 			},
-			{
-				path: 'affiliate',
-				name: 'Affiliate',
-				component: () => import('@/pages/affiliate/AffiliatePage.vue'),
-				meta: { title: __('Affiliate'), feature: 'affiliates' },
-			},
-			{
-				path: 'settings',
-				name: 'Settings',
-				component: () => import('@/pages/settings/SettingsPage.vue'),
-				meta: { title: 'Settings' },
-			},
+			{ path: 'affiliate', redirect: '/overview' },
+			{ path: 'settings', redirect: '/cluster-settings' },
 			// Mobile opens each settings tab as its own page — no dialog on a
 			// phone. Desktop reaches the same tabs through the settings dialog,
 			// but these routes stay valid there (deep links, browser Back).
-			{
-				path: 'settings/:tab',
-				name: 'SettingsTab',
-				component: () => import('@/pages/settings/SettingsDetailPage.vue'),
-				meta: { title: 'Settings' },
-			},
-			{ path: 'team', redirect: '/team/members' },
+			{ path: 'settings/:tab', redirect: '/cluster-settings' },
+			{ path: 'team', redirect: '/overview' },
 			// Members + roles share one tabbed page. Settings fold into this surface
 			// (rename beside the title, transfer on member rows, delete in team menu).
 			// /team/roles and /team/settings stay as aliases.
-			{
-				path: 'team/members',
-				name: 'Members',
-				component: () => import('@/pages/team/AccessPage.vue'),
-				meta: { title: 'Team' },
-			},
-			{ path: 'team/roles', redirect: '/team/members' },
-			{ path: 'team/settings', redirect: '/team/members' },
+			{ path: 'team/members', redirect: '/overview' },
+			{ path: 'team/roles', redirect: '/overview' },
+			{ path: 'team/settings', redirect: '/overview' },
+			{ path: ':pathMatch(.*)*', redirect: '/overview' },
 		],
 	},
 ]

@@ -61,9 +61,13 @@ const execOutput = ref('')
 const execError = ref('')
 const execBusy = ref(false)
 
-const cpSrc = ref('./app.env')
-const cpDst = ref('/etc/app/app.env')
+const cpDirection = ref<'upload' | 'download'>('upload')
+const cpPath = ref('/etc/app/app.env')
+const cpContent = ref('')
 const cpResult = ref('')
+const sessions = ref<any[]>([])
+const agentState = ref<any>(null)
+const attachResult = ref('')
 
 const processes = ref<ProcessRow[]>([])
 
@@ -75,10 +79,12 @@ const labelVal = ref('')
 
 async function load() {
 	try {
-		const res = await kotoApi<{ config: AgentData }>(
-			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/details`,
-		)
+		const id = encodeURIComponent(props.overview.server.resource_id)
+		const res = await kotoApi<{ config: AgentData }>(`/vms/${id}/details`)
 		details.value = res.config
+		agentState.value = await kotoApi(`/vms/${id}/agent`).catch(() => null)
+		const list = await kotoApi<{ sessions: any[] }>(`/vms/${id}/attach`).catch(() => ({ sessions: [] }))
+		sessions.value = list.sessions
 		agentError.value = ''
 	} catch (e) {
 		agentError.value = e instanceof Error ? e.message : 'Could not load agent info'
@@ -123,14 +129,44 @@ async function runCp() {
 	execError.value = ''
 	cpResult.value = ''
 	try {
-		const res = await kotoApi<{ message: string }>(
-			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/agent`,
-			{ method: 'POST', body: { action: 'cp', source: cpSrc.value.trim(), destination: cpDst.value.trim() } },
+		const body: Record<string, unknown> = { direction: cpDirection.value, path: cpPath.value.trim() }
+		if (cpDirection.value === 'upload') body.content = cpContent.value
+		const res = await kotoApi<any>(
+			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/cp`,
+			{ method: 'POST', body },
 		)
-		cpResult.value = res.message
-		successToast(res.message)
+		cpResult.value =
+			cpDirection.value === 'download' && res.content_base64
+				? atob(res.content_base64)
+				: `${res.direction} ${res.path}: ${res.size_bytes} bytes (${res.command?.status || 'done'})`
+		successToast('File copy complete')
 	} catch (e) {
 		execError.value = e instanceof Error ? e.message : 'File copy failed'
+	}
+}
+async function runAttach(kind: 'attach' | 'debug') {
+	execError.value = ''
+	try {
+		const res = await kotoApi<any>(
+			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/${kind}`,
+			{ method: 'POST', body: {} },
+		)
+		attachResult.value = `${kind} session ${res.session_id}${res.console_url ? ' · ' + res.console_url : ''}`
+		await load()
+		successToast(`${kind} session open`)
+	} catch (e) {
+		execError.value = e instanceof Error ? e.message : `${kind} failed`
+	}
+}
+async function closeSession(sessionId: string) {
+	try {
+		await kotoApi(
+			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/attach/${encodeURIComponent(sessionId)}/close`,
+			{ method: 'POST', body: {} },
+		)
+		await load()
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Close failed')
 	}
 }
 
@@ -138,8 +174,8 @@ async function runTop() {
 	execError.value = ''
 	try {
 		const res = await kotoApi<{ processes: ProcessRow[] }>(
-			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/agent`,
-			{ method: 'POST', body: { action: 'top' } },
+			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/top`,
+			{ method: 'POST', body: {} },
 		)
 		processes.value = res.processes
 	} catch (e) {
@@ -255,15 +291,38 @@ function addLabel() {
 					</table>
 				</div>
 
+				<!-- attach / debug sessions -->
+				<div class="space-y-2 border-t border-outline-gray-1 pt-3">
+					<label class="block text-p-xs-medium text-ink-gray-7">Console attach and debug shell</label>
+					<div class="flex flex-wrap gap-2">
+						<Button size="sm" variant="outline" label="Attach" @click="runAttach('attach')" />
+						<Button size="sm" variant="outline" label="Debug Shell" @click="runAttach('debug')" />
+						<span v-if="agentState" class="text-p-xs text-ink-gray-6">
+							Agent {{ agentState.agent?.connected ? 'connected' : 'disconnected' }} · {{ agentState.sessions }} open sessions
+						</span>
+					</div>
+					<p v-if="attachResult" class="font-mono text-xs text-ink-green-6">{{ attachResult }}</p>
+					<ul v-if="sessions.length" class="space-y-1 font-mono text-xs text-ink-gray-7">
+						<li v-for="s in sessions.slice(0, 8)" :key="s.id" class="flex flex-wrap items-center gap-2">
+							<span>{{ s.kind }} {{ s.id }} · {{ s.status }}</span>
+							<a v-if="s.console_url" :href="s.console_url" target="_blank" rel="noreferrer" class="text-ink-blue-6">console</a>
+							<Button v-if="s.status === 'open'" size="sm" variant="ghost" label="Close" @click="closeSession(s.id)" />
+						</li>
+					</ul>
+					<p v-else class="text-p-xs text-ink-gray-5">No console sessions yet.</p>
+				</div>
+
 				<!-- koto vm cp -->
 				<div class="space-y-2 border-t border-outline-gray-1 pt-3">
-					<label class="block text-p-xs-medium text-ink-gray-7">Copy files over vsock (koto vm cp)</label>
-					<div class="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
-						<TextInput v-model="cpSrc" class="font-mono text-xs" placeholder="./local.conf" />
-						<TextInput v-model="cpDst" class="font-mono text-xs" placeholder="/etc/app/local.conf" />
+					<label class="block text-p-xs-medium text-ink-gray-7">Copy files (koto cp, 1 MiB cap)</label>
+					<div class="flex flex-wrap gap-2">
+						<Button size="sm" :variant="cpDirection === 'upload' ? 'solid' : 'outline'" label="Upload" @click="cpDirection = 'upload'" />
+						<Button size="sm" :variant="cpDirection === 'download' ? 'solid' : 'outline'" label="Download" @click="cpDirection = 'download'" />
+						<TextInput v-model="cpPath" class="min-w-48 flex-1 font-mono text-xs" placeholder="/etc/app/local.conf" />
 						<Button size="sm" variant="outline" label="Copy File" @click="runCp" />
 					</div>
-					<p v-if="cpResult" class="font-mono text-xs text-ink-green-6">{{ cpResult }}</p>
+					<TextInput v-if="cpDirection === 'upload'" v-model="cpContent" class="font-mono text-xs" placeholder="File content to upload" />
+					<pre v-if="cpResult" class="overflow-x-auto rounded-4 bg-surface-gray-1 p-2 font-mono text-xs text-ink-gray-9">{{ cpResult }}</pre>
 				</div>
 			</div>
 		</SettingsSection>

@@ -56,7 +56,16 @@ interface RegistryRow {
 	created_at: string
 }
 
+interface BuildRow {
+	id: string
+	ref: string
+	status: string
+	progress: number
+	steps: { name: string; status: string }[]
+	image_id: string | null
+}
 interface ImagesPayload {
+	builds?: BuildRow[]
 	images: OciImage[]
 	kernels: KernelRow[]
 	registries: RegistryRow[]
@@ -82,6 +91,14 @@ const pullRef = ref('ghcr.io/coffeeinit/koto-node:22')
 const pullFormat = ref<'ext4' | 'squashfs'>('ext4')
 const pullSize = ref('256')
 const pulling = ref(false)
+const searchQuery = ref('')
+const searchResults = ref<OciImage[] | null>(null)
+const builds = ref<BuildRow[]>([])
+const buildEvents = ref<any[]>([])
+const loadOpen = ref(false)
+const loadText = ref('')
+const inspectHistory = ref<any[]>([])
+const inspectManifest = ref<any>(null)
 
 // Inspect Dialog
 const inspectImage = ref<OciImage | null>(null)
@@ -116,6 +133,7 @@ async function load() {
 	error.value = ''
 	try {
 		data.value = await kotoApi<ImagesPayload>('/images')
+		builds.value = data.value.builds ?? []
 	} catch (e) {
 		error.value = e instanceof Error ? e.message : 'Failed to load images and kernels'
 	} finally {
@@ -125,9 +143,54 @@ async function load() {
 
 onMounted(load)
 
+async function pollBuild(buildId: string) {
+	let since = 0
+	buildEvents.value = []
+	for (let i = 0; i < 40; i += 1) {
+		const res = await kotoApi<any>(`/images/builds/${encodeURIComponent(buildId)}/events?since=${since}&wait=5`)
+		buildEvents.value = [...buildEvents.value, ...(res.events ?? [])]
+		since = res.next_since ?? since
+		const row = builds.value.find((b) => b.id === buildId)
+		if (row) { row.status = res.status; row.progress = res.progress; row.steps = res.steps }
+		if (res.status === 'succeeded' || res.status === 'failed') break
+	}
+	await load()
+}
+async function runSearch() {
+	try {
+		const res = await kotoApi<{ images: OciImage[] }>(`/images/search?q=${encodeURIComponent(searchQuery.value.trim())}`)
+		searchResults.value = res.images
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Search failed')
+	}
+}
+async function submitLoad() {
+	try {
+		const text = loadText.value.trim()
+		const body = text.startsWith('{') ? { bundle: JSON.parse(text) } : { content_base64: text }
+		await kotoApi('/images/load', { method: 'POST', body })
+		loadOpen.value = false
+		loadText.value = ''
+		await load()
+		successToast('Image loaded')
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Load failed')
+	}
+}
 async function submitPull() {
 	pulling.value = true
 	try {
+		if (pullMode.value === 'build') {
+			const res = await kotoApi<any>('/images/build', {
+				method: 'POST',
+				body: { ref: pullRef.value.trim(), rootfs_format: pullFormat.value, size_mib: Number(pullSize.value || 256) },
+			})
+			pullOpen.value = false
+			builds.value = [res.build, ...builds.value]
+			successToast('Build started')
+			void pollBuild(res.build_id)
+			return
+		}
 		await kotoApi('/images/pull', {
 			method: 'POST',
 			body: {
@@ -139,7 +202,7 @@ async function submitPull() {
 		})
 		pullOpen.value = false
 		await load()
-		successToast(pullMode.value === 'build' ? 'Image built and converted to rootfs' : 'OCI image pulled')
+		successToast('OCI image pulled')
 	} catch (e) {
 		errorToast(e instanceof Error ? e.message : 'Failed to pull image')
 	} finally {
@@ -261,11 +324,38 @@ async function pruneCache() {
 	}
 }
 
-function openInspect(img: OciImage) {
+async function openInspect(img: OciImage) {
 	inspectImage.value = img
 	tagTarget.value = img.ref
 	labelKey.value = ''
 	labelValue.value = ''
+	inspectHistory.value = []
+	inspectManifest.value = null
+	try {
+		const [hist, man] = await Promise.all([
+			kotoApi<any>(`/images/${encodeURIComponent(img.id)}/history`),
+			kotoApi<any>(`/images/${encodeURIComponent(img.id)}/manifest`),
+		])
+		inspectHistory.value = hist.history ?? []
+		inspectManifest.value = man.manifest ?? null
+	} catch {
+		// Inspect stays usable with layer data alone.
+	}
+}
+async function saveImage(img: OciImage) {
+	try {
+		const res = await kotoApi<any>(`/images/${encodeURIComponent(img.id)}/save`, { method: 'POST', body: {} })
+		const blob = new Blob([JSON.stringify(res.bundle, null, 2) + '\n'], { type: 'application/json' })
+		const url = URL.createObjectURL(blob)
+		const a = document.createElement('a')
+		a.href = url
+		a.download = res.filename || `${img.id}-bundle.json`
+		a.click()
+		URL.revokeObjectURL(url)
+		successToast(`Saved ${img.ref}`)
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Save failed')
+	}
 }
 
 const imageSelectOptions = computed(() =>
@@ -294,21 +384,6 @@ async function runImageDiff() {
 	}
 }
 
-async function exportImage(img: OciImage) {
-	try {
-		const bundle = await kotoApi(`/images/${encodeURIComponent(img.id)}/export`)
-		const blob = new Blob([JSON.stringify(bundle, null, 2) + '\n'], { type: 'application/json' })
-		const url = URL.createObjectURL(blob)
-		const a = document.createElement('a')
-		a.href = url
-		a.download = `${img.id}-bundle.json`
-		a.click()
-		URL.revokeObjectURL(url)
-		successToast(`Exported ${img.ref}`)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Export failed')
-	}
-}
 </script>
 
 <template>
@@ -327,6 +402,7 @@ async function exportImage(img: OciImage) {
 					label="Build Rootfs"
 					@click="pullMode = 'build'; pullOpen = true"
 				/>
+				<Button variant="outline" icon-left="lucide-upload" label="Load Image" @click="loadOpen = true" />
 				<Button
 					variant="solid"
 					icon-left="lucide-download"
@@ -370,8 +446,27 @@ async function exportImage(img: OciImage) {
 			<template v-else-if="data">
 				<!-- Tab 1: OCI Images -->
 				<div v-if="activeTab === 'images'" class="space-y-4">
+					<div class="flex flex-wrap gap-2">
+						<TextInput v-model="searchQuery" class="min-w-56 flex-1" placeholder="Search images by ref, tag, label, digest" @keydown.enter="runSearch" />
+						<Button size="sm" variant="outline" label="Search" @click="runSearch" />
+						<Button v-if="searchResults" size="sm" variant="ghost" label="Clear" @click="searchResults = null; searchQuery = ''" />
+					</div>
+					<p v-if="searchResults" class="text-p-xs text-ink-gray-6">{{ searchResults.length }} search results</p>
+					<div v-if="builds.length" class="space-y-2 rounded-5 border border-outline-gray-1 p-4">
+						<p class="text-base-medium text-ink-gray-8">Image builds</p>
+						<div v-for="b in builds.slice(0, 5)" :key="b.id" class="space-y-1">
+							<div class="flex flex-wrap justify-between gap-2 text-p-xs text-ink-gray-6">
+								<span class="font-mono">{{ b.ref }}</span><span>{{ b.status }} · {{ b.progress }}%</span>
+							</div>
+							<div class="h-1.5 overflow-hidden rounded-full bg-surface-gray-3">
+								<div class="h-full rounded-full bg-ink-gray-7" :style="{ width: b.progress + '%' }" />
+							</div>
+							<p class="font-mono text-xs text-ink-gray-5">{{ b.steps.map((x) => x.name + ':' + x.status).join(' · ') }}</p>
+						</div>
+						<pre v-if="buildEvents.length" class="max-h-32 overflow-auto rounded-4 bg-surface-gray-1 p-2 font-mono text-xs">{{ buildEvents.map((e) => e.seq + ' ' + e.step + ' ' + e.message).join('\n') }}</pre>
+					</div>
 					<EmptyState
-						v-if="!data.images.length"
+						v-if="!(searchResults ?? data.images).length"
 						icon="lucide-layers"
 						title="No rootfs images available"
 						description="Pull an OCI container image and convert it to ext4 or squashfs."
@@ -394,7 +489,7 @@ async function exportImage(img: OciImage) {
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-outline-gray-1">
-								<tr v-for="img in data.images" :key="img.id" class="hover:bg-surface-gray-1/40">
+								<tr v-for="img in searchResults ?? data.images" :key="img.id" class="hover:bg-surface-gray-1/40">
 									<td class="px-3.5 py-2.5">
 										<div class="font-mono text-xs font-medium text-ink-gray-9">{{ img.ref }}</div>
 										<div class="mt-0.5 flex flex-wrap items-center gap-2 text-p-xs text-ink-gray-5">
@@ -436,7 +531,8 @@ async function exportImage(img: OciImage) {
 												:label="img.mounted ? 'Unmount' : 'Mount'"
 												@click="runImageAction(img, { action: img.mounted ? 'unmount' : 'mount' }, img.mounted ? 'Image unmounted' : 'Image mounted')"
 											/>
-											<Button
+											<Button size="sm" variant="outline" label="Push" @click="runImageAction(img, { action: 'push' }, 'Image pushed')" />
+						<Button
 												v-if="img.channel !== 'stable'"
 												size="sm"
 												variant="ghost"
@@ -655,6 +751,16 @@ async function exportImage(img: OciImage) {
 						</ul>
 					</div>
 
+					<div v-if="inspectHistory.length">
+						<p class="mb-1.5 text-p-xs-medium text-ink-gray-6">History</p>
+						<ul class="space-y-1 rounded-4 border border-outline-gray-1 p-2.5 font-mono text-xs text-ink-gray-7">
+							<li v-for="(h, i) in inspectHistory" :key="i">{{ h.kind }} · {{ h.detail }} · {{ h.created_at }}</li>
+						</ul>
+					</div>
+					<div v-if="inspectManifest">
+						<p class="mb-1.5 text-p-xs-medium text-ink-gray-6">Manifest</p>
+						<pre class="max-h-48 overflow-auto rounded-4 border border-outline-gray-1 bg-surface-gray-1 p-2.5 font-mono text-xs">{{ JSON.stringify(inspectManifest, null, 2) }}</pre>
+					</div>
 					<div class="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
 						<div>
 							<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Retag Image (koto image tag)</label>
@@ -717,11 +823,26 @@ async function exportImage(img: OciImage) {
 							size="sm"
 							variant="outline"
 							icon-left="lucide-download"
-							label="Export Bundle"
-							@click="exportImage(inspectImage)"
+							label="Save / Export Bundle"
+							@click="saveImage(inspectImage)"
 						/>
 					</div>
 					<Button label="Close" @click="inspectImage = null" />
+				</div>
+			</template>
+		</Dialog>
+
+		<Dialog v-model="loadOpen" :options="{ title: 'Load Image Bundle', size: 'md' }">
+			<template #body-content>
+				<div class="space-y-3">
+					<p class="text-p-sm text-ink-gray-6">Paste a saved bundle JSON, or its base64 form.</p>
+					<TextInput v-model="loadText" placeholder='{"format":"koto-image-bundle/v1",...}' />
+				</div>
+			</template>
+			<template #actions>
+				<div class="flex justify-end gap-2">
+					<Button label="Cancel" @click="loadOpen = false" />
+					<Button variant="solid" label="Load Image" @click="submitLoad" />
 				</div>
 			</template>
 		</Dialog>

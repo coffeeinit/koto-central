@@ -53,9 +53,51 @@ export const sidebarSections = computed<SidebarSection[]>(() => {
 			label: 'Runtime',
 			items: [
 				{
-					label: 'Virtual Machines',
+					label: 'Overview',
+					icon: 'lucide-layout-dashboard',
+					to: '/overview',
+					condition: canViewServers.value,
+				},
+				{
+					label: 'Nodes',
 					icon: 'lucide-server',
 					to: '/servers',
+					condition: canViewServers.value,
+				},
+				{
+					label: 'New VM',
+					icon: 'lucide-plus',
+					to: '/servers/new',
+					condition: canViewServers.value,
+				},
+				{
+					label: 'Virtual Machines',
+					icon: 'lucide-list',
+					to: '/vms',
+					condition: canViewServers.value,
+				},
+				{
+					label: 'Projects',
+					icon: 'lucide-folder',
+					to: '/projects',
+					condition: canViewServers.value,
+				},
+				{
+					label: 'VM Groups',
+					icon: 'lucide-layers',
+					to: '/groups',
+					condition: canViewServers.value,
+				},
+				{
+					label: 'Events & Commands',
+					icon: 'lucide-activity',
+					to: '/events',
+					condition: canViewServers.value,
+				},
+				{
+					label: 'Cluster Settings',
+					icon: 'lucide-settings',
+					to: '/cluster-settings',
 					condition: canViewServers.value,
 				},
 				{
@@ -114,21 +156,15 @@ export const sidebarSections = computed<SidebarSection[]>(() => {
 			collapsible: true,
 			items: [
 				{
-					label: 'Host & System',
+					label: 'System / About',
 					icon: 'lucide-cpu',
 					to: '/host',
 					condition: isMember.value,
 				},
 				{
-					label: 'Central & CLI Link',
+					label: 'Tokens & Pairing',
 					icon: 'lucide-link-2',
 					to: '/link',
-					condition: isMember.value,
-				},
-				{
-					label: 'Team',
-					icon: 'lucide-users',
-					to: '/team/members',
 					condition: isMember.value,
 				},
 			],

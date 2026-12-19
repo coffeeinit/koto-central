@@ -103,6 +103,33 @@ watch(() => props.server.resource_id, () => {
 	loadV1Config()
 })
 
+const waitState = ref('running')
+const waitResult = ref('')
+async function runCommit() {
+	try {
+		const res = await kotoApi<{ image: { ref: string } }>(
+			`/vms/${encodeURIComponent(props.server.resource_id)}/commit`,
+			{ method: 'POST', body: { ref: commitRef.value.trim() } },
+		)
+		emit('changed')
+		successToast(`Committed rootfs to ${res.image.ref}`)
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Commit failed')
+	}
+}
+async function runWait() {
+	waitResult.value = 'Waiting…'
+	try {
+		const res = await kotoApi<{ matched: boolean; status: string; waited_ms: number }>(
+			`/vms/${encodeURIComponent(props.server.resource_id)}/wait?state=${encodeURIComponent(waitState.value)}&timeout=25`,
+		)
+		waitResult.value = res.matched
+			? `State ${res.status} reached in ${res.waited_ms} ms`
+			: `Wait timed out. State is ${res.status}.`
+	} catch (e) {
+		waitResult.value = e instanceof Error ? e.message : 'Wait failed'
+	}
+}
 async function runLifecycle(body: Record<string, unknown>, message: string) {
 	try {
 		await kotoApi(`/vms/${encodeURIComponent(props.server.resource_id)}/lifecycle`, {
@@ -196,13 +223,21 @@ async function runLifecycle(body: Record<string, unknown>, message: string) {
 						</div>
 					</div>
 					<div>
-						<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Commit Rootfs (koto vm commit)</label>
+					<div class="space-y-2 border-t border-outline-gray-1 pt-3">
+					<label class="block text-p-xs-medium text-ink-gray-6">Wait for state (koto wait)</label>
+					<div class="flex flex-wrap gap-2">
+						<Select v-model="waitState" class="w-36" :options="[{ label: 'Running', value: 'running' }, { label: 'Stopped', value: 'stopped' }, { label: 'Paused', value: 'paused' }]" />
+						<Button size="sm" variant="outline" label="Wait" @click="runWait" />
+						<span v-if="waitResult" class="text-p-xs text-ink-gray-6">{{ waitResult }}</span>
+					</div>
+				</div>
+					<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Commit Rootfs (koto vm commit)</label>
 						<div class="flex gap-2">
 							<TextInput v-model="commitRef" class="flex-1 font-mono text-xs" />
 							<Button
 								size="sm"
 								label="Commit"
-								@click="runLifecycle({ action: 'commit', image_ref: commitRef.trim() }, `Committed rootfs to ${commitRef.trim()}`)"
+								@click="runCommit"
 							/>
 						</div>
 					</div>

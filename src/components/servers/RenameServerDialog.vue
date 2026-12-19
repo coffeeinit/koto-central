@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { Alert, Dialog, TextInput, useCall } from 'frappe-ui'
+import { Alert, Dialog, TextInput } from 'frappe-ui'
 import { computed, ref, watch } from 'vue'
-import { API, method } from '@/api/methods'
+import { kotoApi } from '@/api/kotoV1'
 import type { VirtualMachineRow } from '@/composables/useServers'
-import { useSession } from '@/composables/useSession'
 import { getErrorMessage, successToast } from '@/lib/feedback'
 import { __ } from '@/lib/translate'
 
@@ -15,45 +14,40 @@ const props = defineProps<Props>()
 const open = defineModel<boolean>('open', { default: false })
 const emit = defineEmits<{ renamed: [] }>()
 
-const { activeTeam } = useSession()
 const title = ref('')
 
-const renameCall = useCall<
-	{ title: string },
-	{ team: string; resource_id: string; title: string }
->({
-	url: method(API.renameServer),
-	method: 'POST',
-	immediate: false,
-})
+const renameError = ref('')
+const renaming = ref(false)
 
 watch(open, (isOpen) => {
 	if (!isOpen) return
 
 	title.value = props.server.title || ''
-	renameCall.reset()
+	renameError.value = ''
 })
 
 const canSave = computed(() => {
 	const next = title.value.trim()
-	return !!next && next !== props.server.title && !!activeTeam.value
+	return !!next && next !== props.server.title
 })
 
-const error = computed(() =>
-	renameCall.error
-		? getErrorMessage(renameCall.error, "Couldn't rename the server.")
-		: '',
-)
+const error = computed(() => renameError.value)
 
 async function save(): Promise<void> {
-	if (!canSave.value || !activeTeam.value) return
-
-	await renameCall.submit({
-		team: activeTeam.value,
-		resource_id: props.server.resource_id,
-		title: title.value.trim(),
-	})
-	if (renameCall.error) return
+	if (!canSave.value) return
+	renaming.value = true
+	renameError.value = ''
+	try {
+		await kotoApi(`/vms/${encodeURIComponent(props.server.resource_id)}/rename`, {
+			method: 'POST',
+			body: { name: title.value.trim() },
+		})
+	} catch (e) {
+		renameError.value = getErrorMessage(e, "Couldn't rename the server.")
+		return
+	} finally {
+		renaming.value = false
+	}
 
 	successToast(__('Server renamed'))
 	open.value = false

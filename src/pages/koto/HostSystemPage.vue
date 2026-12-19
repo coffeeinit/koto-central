@@ -51,6 +51,28 @@ const loading = ref(true)
 const error = ref('')
 const busyAction = ref('')
 const logFilter = ref('all')
+const supervisor = ref<any>(null)
+async function loadSupervisor() {
+	try {
+		const res = await kotoApi<any>('/host/supervisor')
+		supervisor.value = res.supervisor
+	} catch {
+		supervisor.value = null
+	}
+}
+async function runSupervisor(action: string) {
+	busyAction.value = `/host/supervisor/${action}`
+	try {
+		const res = await kotoApi<any>('/host/supervisor', { method: 'POST', body: { action } })
+		supervisor.value = res.supervisor
+		await load()
+		successToast(`Supervisor ${action} complete`)
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Supervisor action failed')
+	} finally {
+		busyAction.value = ''
+	}
+}
 
 async function load() {
 	loading.value = true
@@ -64,7 +86,7 @@ async function load() {
 	}
 }
 
-onMounted(load)
+onMounted(() => { void load(); void loadSupervisor() })
 
 async function runHostAction(path: string, successMessage: string) {
 	busyAction.value = path
@@ -177,7 +199,7 @@ const diskBreakdown = computed(() => {
 
 			<div class="mb-6 flex flex-wrap items-start justify-between gap-3">
 				<div class="space-y-1">
-					<h1 class="text-xl-semibold text-ink-gray-9">Host & System Runtime</h1>
+					<h1 class="text-xl-semibold text-ink-gray-9">System / About</h1>
 					<p class="text-p-sm text-ink-gray-6">
 						Single-host Firecracker <span class="font-mono">v1.19.0-dev</span> runtime health, Jailer isolation, disk usage, CPU templates, and system logs.
 					</p>
@@ -292,6 +314,27 @@ const diskBreakdown = computed(() => {
 							/>
 						</div>
 					</div>
+				</SettingsSection>
+
+				<SettingsSection title="Supervisor" description="Daemon supervisor status and actions.">
+					<div class="flex flex-wrap items-center justify-between gap-3 rounded-5 border border-outline-gray-1 bg-surface-gray-1/60 p-4">
+						<div class="space-y-1 text-p-sm">
+							<Badge :label="supervisor ? `Supervisor ${supervisor.status}` : 'Supervisor unknown'" :theme="supervisor?.status === 'Running' ? 'green' : 'gray'" />
+							<p v-if="supervisor" class="text-p-xs text-ink-gray-6">
+								PID {{ supervisor.pid ?? 'none' }} · restarts {{ supervisor.restarts }} · last action {{ supervisor.last_action || 'none' }} · {{ supervisor.running_vms }}/{{ supervisor.vms }} VMs running
+							</p>
+							<p v-else class="text-p-xs text-ink-gray-6">No supervisor data yet.</p>
+						</div>
+						<div class="flex flex-wrap gap-2">
+							<Button size="sm" variant="outline" label="Start" :loading="busyAction === '/host/supervisor/start'" @click="runSupervisor('start')" />
+							<Button size="sm" variant="outline" label="Restart" :loading="busyAction === '/host/supervisor/restart'" @click="runSupervisor('restart')" />
+							<Button size="sm" variant="outline" label="Reload" :loading="busyAction === '/host/supervisor/reload'" @click="runSupervisor('reload')" />
+							<Button size="sm" variant="ghost" theme="red" label="Stop" :loading="busyAction === '/host/supervisor/stop'" @click="runSupervisor('stop')" />
+						</div>
+					</div>
+					<ul v-if="supervisor?.log?.length" class="mt-2 space-y-1 font-mono text-xs text-ink-gray-6">
+						<li v-for="(entry, i) in supervisor.log.slice(0, 5)" :key="i">{{ entry.ts }} {{ entry.detail }}</li>
+					</ul>
 				</SettingsSection>
 
 				<!-- koto doctor checks -->

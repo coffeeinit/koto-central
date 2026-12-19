@@ -67,7 +67,18 @@ interface PortRow {
 	active: boolean
 }
 
+interface ForwardRow {
+	id: string
+	vm_id: string
+	bind_address: string
+	local_port: number
+	target_host: string
+	remote_port: number
+	protocol: 'tcp' | 'udp'
+	status: 'active' | 'closed'
+}
 interface NetworkingPayload {
+	port_forwards?: ForwardRow[]
 	networks: VirtualNetwork[]
 	tap_devices: TapDevice[]
 	bridges: BridgeRow[]
@@ -120,12 +131,46 @@ const portVmId = ref('')
 const hostPort = ref('8443')
 const guestPort = ref('443')
 const portProto = ref<'tcp' | 'udp'>('tcp')
+const forwards = ref<ForwardRow[]>([])
+const fwdLocal = ref('18080')
+const fwdRemote = ref('80')
+const fwdBind = ref('127.0.0.1')
+async function loadForwards() {
+	try {
+		const res = await kotoApi<{ port_forwards: ForwardRow[] }>('/port-forwards')
+		forwards.value = res.port_forwards ?? []
+	} catch {
+		forwards.value = []
+	}
+}
+async function createForward() {
+	try {
+		await kotoApi('/port-forwards', {
+			method: 'POST',
+			body: { vm_id: portVmId.value, bind_address: fwdBind.value, local_port: Number(fwdLocal.value), remote_port: Number(fwdRemote.value), protocol: portProto.value },
+		})
+		await loadForwards()
+		successToast('Port forward active')
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Port forward failed')
+	}
+}
+async function closeForward(id: string) {
+	try {
+		await kotoApi(`/port-forwards/${encodeURIComponent(id)}`, { method: 'DELETE' })
+		await loadForwards()
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Close failed')
+	}
+}
 
 async function load() {
 	loading.value = true
 	error.value = ''
 	try {
 		data.value = await kotoApi<NetworkingPayload>('/networking')
+		forwards.value = data.value.port_forwards ?? forwards.value
+		void loadForwards()
 		if (!portVmId.value && data.value.vms.length) {
 			portVmId.value = data.value.vms[0].resource_id
 			groupVmId.value = data.value.vms[0].resource_id
@@ -520,7 +565,7 @@ async function createPort() {
 								variant="solid"
 								label="Create Group"
 								:disabled="!groupName.trim()"
-								@click="postJson('/groups', { name: groupName.trim(), vms: groupVmId ? [groupVmId] : [] }, 'Network group created'); groupName = ''"
+								@click="postJson('/network-groups', { name: groupName.trim(), vms: groupVmId ? [groupVmId] : [] }, 'Network group created'); groupName = ''"
 							/>
 						</div>
 						<ul class="divide-y divide-outline-gray-1">
@@ -529,7 +574,7 @@ async function createPort() {
 									<span class="font-mono font-semibold text-ink-gray-9">{{ g.name }}</span>
 									<span class="ml-2 font-mono text-xs text-ink-gray-6">VMs: {{ g.vms.join(', ') || 'none' }}</span>
 								</div>
-								<Button size="sm" variant="ghost" theme="red" icon="lucide-trash-2" @click="delPath(`/groups/${encodeURIComponent(g.name)}`, 'Group removed')" />
+								<Button size="sm" variant="ghost" theme="red" icon="lucide-trash-2" @click="delPath(`/network-groups/${encodeURIComponent(g.name)}`, 'Group removed')" />
 							</li>
 						</ul>
 					</div>
@@ -567,6 +612,24 @@ async function createPort() {
 							</tr>
 						</tbody>
 					</table>
+				<div class="space-y-3 border-t border-outline-gray-1 p-4">
+					<p class="text-base-medium text-ink-gray-8">Port forwards</p>
+					<p class="text-p-xs text-ink-gray-6">A forward binds a local address and relays to the VM. It is distinct from a published port.</p>
+					<div class="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_1fr_auto]">
+						<Select v-model="portVmId" :options="vmOptions" />
+						<TextInput v-model="fwdBind" placeholder="127.0.0.1" />
+						<TextInput v-model="fwdLocal" placeholder="Local port" />
+						<TextInput v-model="fwdRemote" placeholder="Remote port" />
+						<Button size="sm" variant="solid" label="Forward" @click="createForward" />
+					</div>
+					<ul v-if="forwards.length" class="space-y-1 font-mono text-xs text-ink-gray-7">
+						<li v-for="f in forwards" :key="f.id" class="flex flex-wrap items-center gap-2">
+							<span>{{ f.bind_address }}:{{ f.local_port }} -&gt; {{ f.target_host }}:{{ f.remote_port }}/{{ f.protocol }} · {{ f.vm_id }} · {{ f.status }}</span>
+							<Button v-if="f.status === 'active'" size="sm" variant="ghost" theme="red" label="Close" @click="closeForward(f.id)" />
+						</li>
+					</ul>
+					<p v-else class="text-p-sm text-ink-gray-6">No port forwards yet.</p>
+				</div>
 				</div>
 			</template>
 		</div>

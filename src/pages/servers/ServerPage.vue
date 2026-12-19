@@ -19,6 +19,9 @@ import NetworkingTab from '@/components/servers/detail/NetworkingTab.vue'
 import OverviewTab from '@/components/servers/detail/OverviewTab.vue'
 import SettingsTab from '@/components/servers/detail/SettingsTab.vue'
 import StorageTab from '@/components/servers/detail/StorageTab.vue'
+import VmEventsTab from '@/components/servers/detail/VmEventsTab.vue'
+import VmLogsTab from '@/components/servers/detail/VmLogsTab.vue'
+import VmMetricsTab from '@/components/servers/detail/VmMetricsTab.vue'
 import RenameServerDialog from '@/components/servers/RenameServerDialog.vue'
 import ResizeServerDialog from '@/components/servers/ResizeServerDialog.vue'
 import TerminateServerDialog from '@/components/servers/TerminateServerDialog.vue'
@@ -44,13 +47,15 @@ type PowerCommand = Exclude<ServerCommand, 'terminate'>
 
 const TABS = [
 	{ label: 'Overview', value: 'overview', iconLeft: 'lucide-gauge' },
+	{ label: 'Console', value: 'console', iconLeft: 'lucide-terminal' },
+	{ label: 'Logs', value: 'logs', iconLeft: 'lucide-scroll-text' },
+	{ label: 'Metrics', value: 'metrics', iconLeft: 'lucide-chart-line' },
+	{ label: 'Snapshots', value: 'snapshots', iconLeft: 'lucide-camera' },
+	{ label: 'Network', value: 'network', iconLeft: 'lucide-network' },
+	{ label: 'Events', value: 'events', iconLeft: 'lucide-activity' },
+	{ label: 'Settings', value: 'settings', iconLeft: 'lucide-settings' },
 	{ label: 'Firecracker', value: 'firecracker', iconLeft: 'lucide-flame' },
 	{ label: 'Storage', value: 'storage', iconLeft: 'lucide-hard-drive' },
-	{ label: 'Networking', value: 'networking', iconLeft: 'lucide-network' },
-	{ label: 'Console & Agent', value: 'access', iconLeft: 'lucide-terminal' },
-	{ label: 'Snapshots', value: 'snapshots', iconLeft: 'lucide-camera' },
-	{ label: 'Logs & Activity', value: 'activity', iconLeft: 'lucide-history' },
-	{ label: 'Settings', value: 'settings', iconLeft: 'lucide-settings' },
 ]
 
 const route = useRoute()
@@ -151,8 +156,13 @@ const actions = computed(() =>
 	}),
 )
 
+const LEGACY_TABS: Record<string, string> = {
+	access: 'console',
+	activity: 'logs',
+	networking: 'network',
+}
 const activeTab = computed({
-	get: () => String(route.params.tab || 'overview'),
+	get: () => LEGACY_TABS[String(route.params.tab || '')] || String(route.params.tab || 'overview'),
 	set: (tab: string) =>
 		router.replace({
 			params: { ...route.params, tab: tab === 'overview' ? '' : tab },
@@ -326,8 +336,23 @@ watch(
 						/>
 					</TabList>
 				</Tabs>
+				<VmLogsTab
+					v-if="activeTab === 'logs'"
+					:resource-id="server.resource_id"
+					class="mt-6"
+				/>
+				<VmMetricsTab
+					v-else-if="activeTab === 'metrics'"
+					:resource-id="server.resource_id"
+					class="mt-6"
+				/>
+				<VmEventsTab
+					v-else-if="activeTab === 'events'"
+					:resource-id="server.resource_id"
+					class="mt-6"
+				/>
 				<ActivityTab
-					v-if="activeTab === 'activity'"
+					v-else-if="activeTab === 'activity'"
 					:resource-id="server.resource_id"
 					class="mt-6"
 				/>
@@ -393,7 +418,7 @@ watch(
 				/>
 
 				<NetworkingTab
-					v-else-if="activeTab === 'networking'"
+					v-else-if="activeTab === 'network'"
 					:server="server"
 					:overview="details"
 					:can-manage-network="!!actions.network"
@@ -402,7 +427,7 @@ watch(
 				/>
 
 				<AgentConsoleTab
-					v-else-if="activeTab === 'access'"
+					v-else-if="activeTab === 'console'"
 					:overview="details"
 					:can-manage-keys="canManageSSHKeys"
 					:can-manage-network="!!actions.network"

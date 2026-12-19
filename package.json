@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "vue-tsc --noEmit"
+    "lint": "vue-tsc --noEmit",
+    "test": "KOTO_CENTRAL_DB=$(mktemp -u /tmp/koto-central-test-XXXXXX.db) bun test server/security.test.ts server/nodes.test.ts server/cluster.test.ts server/commands.test.ts server/agent.test.ts server/stateStore.test.ts server/deepen.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

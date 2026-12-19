@@ -25,9 +25,9 @@ const linkForm = ref<InstanceType<typeof LinkSettingsForm> | null>(null)
 			</Teleport>
 
 			<div class="mb-6 space-y-1">
-				<h1 class="text-xl-semibold text-ink-gray-9">Central & CLI Link</h1>
+				<h1 class="text-xl-semibold text-ink-gray-9">Tokens & Pairing</h1>
 				<p class="text-p-sm text-ink-gray-6">
-					Pair your <span class="font-mono">koto</span> CLI with Koto Central in both directions — generate a Central token for <span class="font-mono">koto login</span>, or register a local/remote Koto host daemon URL and token.
+					Create Central tokens for the koto CLI, link direct host daemons, and rotate node tokens. Agent nodes join from the Nodes page with a one-time join token.
 				</p>
 			</div>
 

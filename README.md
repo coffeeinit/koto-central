@@ -1,40 +1,56 @@
-# Central dashboard, standalone (official UI + Python backend)
+# koto-central
 
-    central-standalone/
-      dashboard/   official frappe/central dashboard (Vue + frappe-ui)
-      backend/     small FastAPI backend that serves the calls the dashboard makes
+Central dashboard and API for koto nodes and VMs. Central is the
+control plane. Each node runs the koto CLI daemon.
 
-## 1. Start the backend
+## Run
 
-    cd backend
-    pip install -r requirements.txt
-    uvicorn app:app --port 8000 --reload
+    bun install
+    bun run dev        # Express API + Vite dashboard
 
-## 2. Start the dashboard (new terminal)
+Production:
 
-    cd dashboard
-    npm install
-    npm run dev          # open http://localhost:5173/dashboard/
+    bun run build
+    NODE_ENV=production bun run start
 
-## 3. Sign in
+Open `/dashboard/`. Sign in with `admin` / `admin`. A warning banner
+stays on each page until you change the password. Set
+`KOTO_ADMIN_USER` and `KOTO_ADMIN_PASSWORD` to override the default
+credentials. One admin account has full access. There are no roles.
 
-1. Go to http://localhost:5173/dashboard/login
-2. Enter any email, for example jana@example.com, and click Continue.
-3. The login code is always **123456** (it is also printed in the backend terminal).
-4. You land on the Servers page with team "Acme Labs" and 3 sample servers.
+## Pages
 
-## What the backend does
+- Overview, Nodes, New VM, Virtual Machines, Projects, VM Groups,
+  Events and Commands, Cluster Settings, Images and Kernels, Volumes,
+  Networking, Snapshots, Presets and Apply, System / About, Tokens
+  and Pairing.
+- VM detail tabs: Overview, Console, Logs, Metrics, Snapshots,
+  Network, Events, Settings, Firecracker, Storage.
 
-- `central.api.auth.send_code` / `verify_code`: email login. Sets the `user_id` cookie the dashboard reads as the session.
-- `central.api.identity.*`: your team, profile, and capabilities.
-- `central.api.servers.registry` and `list_instances`: sample servers and regions.
-- Every other call returns an empty answer (`[]` or `null`), so pages show empty states.
+## Nodes
 
-## Changes made to the official dashboard
+Two transports exist. Direct: add a node by IP address and Central
+calls its daemon. Agent: create a join token on the Nodes page, copy
+the join command, and run it on the node. The agent dials out, so a
+node behind NAT needs no inbound port. The contract is in
+`docs/node-api.md`.
 
-- `dashboard/vite.config.ts`: build output goes to `./dist`, Frappe-only options removed, and `/api` is proxied to `http://127.0.0.1:8000`.
-- `dashboard/package.json`: `frappe-ui` is `1.0.1` from npm (the GitHub install fails in this setup).
+## Data
 
-## Adding your own data
+Empty state is the default. Sample data loads only with
+`KOTO_CENTRAL_SEED=1`. State lives in SQLite in WAL mode
+(`.koto-central.db`, or `KOTO_CENTRAL_DB`). Old JSON state files
+migrate on first open. See `docs/database.md` for the store
+interface, revision and watch model, and the etcd/Postgres HA
+roadmap.
 
-Edit `backend/app.py`. Add a branch in `v2_method` for each call name (for example `central.api.servers.registry`) and return the shape from `dashboard/src/types`. Restart uvicorn with `--reload` and changes apply.
+Token scopes: `read` can read only, `sync` can read and push node
+state, `full` can do all work. List responses show token previews
+only. A full token shows one time, in the create or rotate response.
+Join tokens and node tokens rest as hashes only.
+
+## Checks
+
+    bun run lint
+    bun run test
+    bun run build

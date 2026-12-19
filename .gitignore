@@ -6,3 +6,12 @@ coverage/
 *.log
 .env*
 !.env.example
+.koto-central-v1-state.json
+.koto-central-test-state.json
+.aistudio/
+__pycache__/
+*.pyc
+.koto-central.db
+.koto-central.db-wal
+.koto-central.db-shm
+*.migrated
