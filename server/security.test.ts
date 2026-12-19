@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { adminAuthState, authRateLimit, isScopeAllowed, isSetupAllowed, verifyAdminLogin } from './kotoAuth.ts';
+import { adminAuthState, authRateLimit, clearSessionCookie, isScopeAllowed, isSetupAllowed, sessionCookieAttrs, setSessionCookie, verifyAdminLogin } from './kotoAuth.ts';
 
 function fakeReq(remoteAddress: string, headers: Record<string, string> = {}, body: unknown = {}) {
   return { socket: { remoteAddress }, headers, body } as never;
@@ -83,5 +83,45 @@ describe('admin login', () => {
     expect(verifyAdminLogin('admin', 'admin')).toBe(false);
     delete process.env.KOTO_ADMIN_USER;
     delete process.env.KOTO_ADMIN_PASSWORD;
+  });
+});
+
+describe('session cookie attributes', () => {
+  function cookieRes() {
+    const headers: Record<string, string> = {};
+    return {
+      headers,
+      res: { setHeader: (k: string, v: string) => { headers[k] = v; } } as never,
+    };
+  }
+  test('plain http uses SameSite=Lax with no Secure or Partitioned', () => {
+    const req = { secure: false, headers: {} } as never;
+    const attrs = sessionCookieAttrs(req, 604800);
+    expect(attrs).toContain('SameSite=Lax');
+    expect(attrs).not.toContain('SameSite=None');
+    expect(attrs).not.toContain('Secure');
+    expect(attrs).not.toContain('Partitioned');
+    const { headers, res } = cookieRes();
+    setSessionCookie(req, res, 'admin', 'http://127.0.0.1:3000');
+    expect(headers['Set-Cookie']).toContain('SameSite=Lax');
+    expect(headers['Set-Cookie']).not.toContain('Secure');
+  });
+  test('https keeps SameSite=None with Secure and Partitioned', () => {
+    for (const req of [
+      { secure: true, headers: {} },
+      { secure: false, headers: { 'x-forwarded-proto': 'https' } },
+    ] as never[]) {
+      const attrs = sessionCookieAttrs(req, 604800);
+      expect(attrs).toContain('SameSite=None');
+      expect(attrs).toContain('Secure');
+      expect(attrs).toContain('Partitioned');
+    }
+  });
+  test('clear cookie follows the same transport rule', () => {
+    const { headers, res } = cookieRes();
+    clearSessionCookie({ secure: false, headers: {} } as never, res);
+    expect(headers['Set-Cookie']).toContain('Max-Age=0');
+    expect(headers['Set-Cookie']).toContain('SameSite=Lax');
+    expect(headers['Set-Cookie']).not.toContain('Secure');
   });
 });

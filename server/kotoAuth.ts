@@ -201,30 +201,33 @@ export function getSessionFromRequest(req: Request): SessionInfo | null {
   return verifySessionToken(token);
 }
 
+// Cookie attributes follow the transport. Browsers reject SameSite=None
+// and Partitioned without Secure, so plain http (loopback dev, LAN) uses
+// SameSite=Lax with no Secure flag. Https keeps the cross-site form.
+// CSRF stays covered by requireCookieOriginProtection on v1 routes.
+export function sessionCookieAttrs(req: Request, maxAge: number): string[] {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const attrs = ['Path=/', 'HttpOnly', `Max-Age=${maxAge}`];
+  if (isHttps) {
+    attrs.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  return attrs;
+}
+
 export function setSessionCookie(req: Request, res: Response, user: string, url: string): void {
   const token = signSession({
     user,
     url,
     exp: Date.now() + SESSION_TTL_MS,
   });
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const attrs = ['Path=/', 'HttpOnly', 'Max-Age=604800'];
-  if (isHttps) {
-    attrs.push('SameSite=None', 'Secure', 'Partitioned');
-  } else {
-    attrs.push('SameSite=None', 'Partitioned');
-  }
+  const attrs = sessionCookieAttrs(req, 604800);
   res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; ${attrs.join('; ')}`);
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const attrs = ['Path=/', 'HttpOnly', 'Max-Age=0'];
-  if (isHttps) {
-    attrs.push('SameSite=None', 'Secure', 'Partitioned');
-  } else {
-    attrs.push('SameSite=None', 'Partitioned');
-  }
+  const attrs = sessionCookieAttrs(req, 0);
   res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; ${attrs.join('; ')}`);
 }
 

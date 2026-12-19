@@ -1308,7 +1308,7 @@ document.getElementById('f').onsubmit = (e) => {
 
   const port = Number(process.env.PORT || 3000);
   httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`Koto Central UI + test backend running on http://0.0.0.0:${port}/dashboard/`);
+    console.log(`Koto Central running on http://0.0.0.0:${port}/dashboard/`);
   });
 }
 
