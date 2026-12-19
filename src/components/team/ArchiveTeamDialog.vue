@@ -51,13 +51,13 @@ const CHECK_COPY: Record<ArchiveCheckKey, CheckCopy> = {
 		passed: 'All servers are terminated',
 		failed: (count) => `${plural(count, 'server')} not terminated`,
 		action: 'Open servers',
-		route: '/servers',
+		route: '/nodes',
 	},
 	snapshots: {
 		passed: 'No paid snapshots',
 		failed: (count) => `${plural(count, 'paid snapshot')} to delete`,
 		action: 'Open snapshots',
-		route: '/servers/snapshots',
+		route: '/snapshots',
 	},
 	buckets: {
 		passed: 'No buckets',

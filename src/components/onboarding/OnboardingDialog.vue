@@ -90,7 +90,7 @@ function goBack(): void {
 async function finish(): Promise<void> {
 	await reload()
 	open.value = false
-	await router.push('/servers')
+	await router.push('/nodes')
 }
 
 const finishStepErrorTitle = __("Couldn't finish this step")

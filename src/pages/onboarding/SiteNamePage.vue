@@ -85,7 +85,7 @@ onMounted(async () => {
 		const status = await readStatus()
 		if (status.site?.claimed && !route.query.return_to)
 			return router.replace({
-				path: '/servers',
+				path: '/nodes',
 				query: { site: status.site.name },
 			})
 		if (
@@ -236,7 +236,7 @@ async function createSite() {
 				class="mt-8 w-full"
 				size="md"
 				label="Go to Koto Cloud"
-				:route="{ path: '/servers' }"
+				:route="{ path: '/nodes' }"
 			/>
 		</template>
 		<template v-else-if="!isFreeTrial">
@@ -253,7 +253,7 @@ async function createSite() {
 				variant="solid"
 				size="md"
 				label="Create a server"
-				:route="{ path: '/servers/new' }"
+				:route="{ path: '/vms/new' }"
 			/>
 		</template>
 		<template v-else>

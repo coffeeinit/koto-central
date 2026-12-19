@@ -58,7 +58,7 @@ async function toggle(enabled: boolean): Promise<void> {
 			<span>
 				The firewall blocks every WireGuard VPN device.
 				<RouterLink
-					:to="`/servers/${resourceId}/networking`"
+					:to="`/vms/${resourceId}/networking`"
 					class="text-p-sm-medium underline"
 					>Allow devices in the firewall</RouterLink
 				>

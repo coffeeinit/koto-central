@@ -92,7 +92,7 @@ function onClusterOpen(payload: { ids: string[]; label: string }): void {
 	locationFilter.value = payload
 }
 function goNewServer(region: string): void {
-	router.push({ path: '/servers/new', query: { region } })
+	router.push({ path: '/vms/new', query: { region } })
 }
 
 // Opening the map shows the current fleet. The feed is a shared singleton that only
@@ -185,7 +185,7 @@ const loadServersErrorTitle = __("Couldn't load your servers")
 				variant="solid"
 				:label="__('New server')"
 				icon-left="lucide-plus"
-				@click="$router.push('/servers/new')"
+				@click="$router.push('/vms/new')"
 			/>
 		</Teleport>
 
@@ -249,7 +249,7 @@ const loadServersErrorTitle = __("Couldn't load your servers")
 				@snapshot="pendingSnapshot = $event"
 				@console="openConsole"
 				@terminate="pendingTerminate = $event"
-				@create="$router.push('/servers/new')"
+				@create="$router.push('/vms/new')"
 			/>
 
 			<!-- The map card, inset beside the list. Filters and alerts float above it;

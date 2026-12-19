@@ -308,7 +308,7 @@ function cloneFromSnapshot() {
 	const row = restoreTarget.value
 	restoreTarget.value = null
 	router.push({
-		path: '/servers/new',
+		path: '/vms/new',
 		query: { region: row.region, snapshot: row.name },
 	})
 }

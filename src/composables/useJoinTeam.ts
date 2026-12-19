@@ -17,7 +17,7 @@ export type JoinStep =
 	| 'sign-in'
 	| 'sign-up'
 
-const DASHBOARD_HOME = '/dashboard/servers'
+const DASHBOARD_HOME = '/dashboard/nodes'
 
 /** The invitation behind an emailed join link, and the actions that answer it. */
 export function useJoinTeam(token: string) {

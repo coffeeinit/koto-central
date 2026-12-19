@@ -103,7 +103,7 @@ onMounted(() => {
 
 function upgrade(): void {
 	router.push({
-		path: `/servers/${props.trial.server}`,
+		path: `/vms/${props.trial.server}`,
 		query: { action: 'resize' },
 	})
 }

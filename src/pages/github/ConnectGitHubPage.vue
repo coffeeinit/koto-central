@@ -133,7 +133,7 @@ const grantLabel = computed(() => {
 					size="md"
 					variant="solid"
 					:label="connection?.return_url ? 'Back to your server' : 'Open Koto Cloud'"
-					@click="goTo(connection?.return_url || '/dashboard/servers')"
+					@click="goTo(connection?.return_url || '/dashboard/nodes')"
 				/>
 			</template>
 

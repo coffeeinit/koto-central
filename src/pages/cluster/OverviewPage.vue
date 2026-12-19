@@ -44,7 +44,7 @@ function pct(used: number, total: number) {
 			</div>
 			<template v-else-if="data">
 				<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-					<button class="rounded-6 border border-outline-gray-1 p-4 text-left hover:bg-surface-gray-1" @click="router.push('/servers')">
+					<button class="rounded-6 border border-outline-gray-1 p-4 text-left hover:bg-surface-gray-1" @click="router.push('/nodes')">
 						<p class="text-p-sm text-ink-gray-6">Nodes</p>
 						<p class="mt-1 text-2xl font-semibold text-ink-gray-9">{{ data.nodes }}</p>
 						<p class="text-p-sm text-ink-gray-6">{{ data.connected_nodes }} connected</p>

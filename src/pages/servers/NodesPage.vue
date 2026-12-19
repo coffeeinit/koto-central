@@ -19,31 +19,6 @@ const regionFilter = ref('')
 const mode = ref<'single' | 'multi'>('multi')
 const commandNote = ref('')
 const confirmTarget = ref<{ node: NodeSummary; action: string } | null>(null)
-const detailNode = ref<NodeSummary | null>(null)
-const nodeSamples = ref<any[]>([])
-const nodeLogs = ref<any[]>([])
-const detailError = ref('')
-async function openNodeDetail(node: NodeSummary) {
-	detailNode.value = node
-	detailError.value = ''
-	try {
-		const [hist, logs] = await Promise.all([
-			kotoApi<any>(`/nodes/${encodeURIComponent(node.id)}/metrics/history?limit=720`),
-			kotoApi<any>(`/nodes/${encodeURIComponent(node.id)}/logs?limit=100`),
-		])
-		nodeSamples.value = hist.samples ?? []
-		nodeLogs.value = logs.logs ?? []
-	} catch (e) {
-		nodeSamples.value = []
-		nodeLogs.value = []
-		detailError.value = e instanceof Error ? e.message : 'Node detail failed'
-	}
-}
-function nodePoints(key: string, scale: (v: number, s: any) => number) {
-	const rows = nodeSamples.value.filter((x) => x[key] != null)
-	if (rows.length < 2) return ''
-	return rows.map((x, i) => `${((i / (rows.length - 1)) * 560 + 20).toFixed(1)},${(110 - Math.min(100, Math.max(0, scale(Number(x[key]), x))) * 0.9).toFixed(1)}`).join(' ')
-}
 async function nodeCommand(node: NodeSummary, action: string, confirm = false) {
 	try {
 		const data = await kotoApi<any>('/commands', {
@@ -104,8 +79,8 @@ const runningVms = computed(() => nodes.value.reduce((sum, n) => sum + n.running
 function statusTheme(status: NodeSummary['status']) {
 	return status === 'Connected' ? 'green' : status === 'Pending' || status === 'Stale' ? 'orange' : 'red'
 }
-function openVms(node: NodeSummary) {
-	router.push({ path: '/vms', query: { node: node.id } })
+function openNode(node: NodeSummary, tab = 'overview') {
+	router.push(`/nodes/${node.id}/${tab}`)
 }
 function formatMemory(mib: number) {
 	return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib} MiB`
@@ -256,7 +231,7 @@ async function copyJoinCommand() {
 							v-for="node in group"
 							:key="node.id"
 							class="flex w-full items-center gap-3 border-b border-outline-gray-1 bg-surface-base px-4 py-3 text-left last:border-b-0 hover:bg-surface-gray-1"
-							@click="openVms(node)"
+							@click="openNode(node)"
 						>
 							<span class="grid size-9 shrink-0 place-items-center rounded-6 bg-surface-gray-2 text-ink-gray-6">
 								<span class="lucide-server size-4" />
@@ -279,13 +254,13 @@ async function copyJoinCommand() {
 								<span class="block text-base-medium text-ink-gray-8">
 									{{ node.vm_count }} VMs · {{ node.running_count }} running
 								</span>
-								<span>{{ node.vcpus }} vCPU · {{ formatMemory(node.memory_megabytes) }} · {{ node.disk_gigabytes }} GiB</span>
+								<span>{{ node.vcpus }} vCPU allocated · {{ formatMemory(node.memory_megabytes) }} allocated<template v-if="node.disk_gigabytes"> · {{ node.disk_gigabytes }} GiB disk</template></span>
 							</span>
 							<span v-if="node.capacity?.cpu_cores" class="hidden w-40 shrink-0 space-y-1.5 lg:block">
 								<span v-for="bar in [
-									{ label: 'CPU', used: node.vcpus, total: node.capacity.cpu_cores },
-									{ label: 'RAM', used: Math.max(node.memory_megabytes, node.capacity.memory_used_mib), total: node.capacity.memory_total_mib },
-									{ label: 'Disk', used: Math.max(node.disk_gigabytes, node.capacity.disk_used_gib), total: node.capacity.disk_total_gib },
+									{ label: 'CPU allocated', used: node.vcpus, total: node.capacity.cpu_cores },
+									{ label: 'RAM used', used: node.capacity.memory_used_mib, total: node.capacity.memory_total_mib },
+									{ label: 'Disk used', used: node.capacity.disk_used_gib, total: node.capacity.disk_total_gib },
 								]" :key="bar.label" class="block">
 									<span class="flex justify-between text-p-xs text-ink-gray-5">
 										<span>{{ bar.label }}</span><span>{{ capacityPercent(bar.used, bar.total) }}%</span>
@@ -299,7 +274,8 @@ async function copyJoinCommand() {
 								</span>
 							</span>
 							<span class="flex shrink-0 gap-1" @click.stop>
-								<Button size="sm" label="Metrics / Logs" @click="openNodeDetail(node)" />
+								<Button size="sm" label="Metrics" @click="openNode(node, 'metrics')" />
+								<Button size="sm" label="Logs" @click="openNode(node, 'logs')" />
 								<Button size="sm" :label="node.cordoned ? 'Uncordon' : 'Cordon'" @click="nodeCommand(node, node.cordoned ? 'node.uncordon' : 'node.cordon')" />
 								<Button size="sm" label="Drain" @click="confirmTarget = { node, action: 'node.drain' }" />
 								<Button v-if="mode === 'multi'" size="sm" label="Remove" @click="confirmTarget = { node, action: 'node.remove' }" />
@@ -311,23 +287,6 @@ async function copyJoinCommand() {
 			</div>
 		</div>
 
-		<div v-if="detailNode" class="mt-4 space-y-3 rounded-6 border border-outline-gray-1 p-4">
-			<div class="flex flex-wrap items-center justify-between gap-2">
-				<p class="text-base-medium text-ink-gray-8">{{ detailNode.name }} metrics and logs</p>
-				<Button size="sm" variant="ghost" label="Close" @click="detailNode = null" />
-			</div>
-			<Alert v-if="detailError" theme="red" title="Node detail" :description="detailError" />
-			<svg v-if="nodePoints('cpu_percent', (v) => v) || nodePoints('memory_used_mib', (v, s) => s.memory_total_mib ? (v / s.memory_total_mib) * 100 : 0)" viewBox="0 0 600 130" class="w-full" role="img" aria-label="Node metrics history chart">
-				<line x1="20" y1="110" x2="580" y2="110" stroke="currentColor" opacity="0.2" />
-				<polyline v-if="nodePoints('cpu_percent', (v) => v)" :points="nodePoints('cpu_percent', (v) => v)" fill="none" stroke="#2563eb" stroke-width="2" />
-				<polyline v-if="nodePoints('memory_used_mib', (v, s) => s.memory_total_mib ? (v / s.memory_total_mib) * 100 : 0)" :points="nodePoints('memory_used_mib', (v, s) => s.memory_total_mib ? (v / s.memory_total_mib) * 100 : 0)" fill="none" stroke="#16a34a" stroke-width="2" />
-			</svg>
-			<p v-else class="text-p-sm text-ink-gray-6">No metric samples yet. Node heartbeat node_metrics data fills this chart. {{ nodeSamples.length }} samples stored.</p>
-			<div class="max-h-56 overflow-y-auto rounded-5 bg-surface-gray-1 p-3 font-mono text-xs">
-				<p v-for="(l, i) in nodeLogs" :key="i" class="py-0.5">{{ l.ts }} [{{ l.source }}] {{ l.level }}: {{ l.message }}</p>
-				<p v-if="!nodeLogs.length" class="text-ink-gray-5">No node logs yet. The agent pushes lines to the node logs route.</p>
-			</div>
-		</div>
 		<Alert v-if="commandNote" theme="gray" title="Node command" :description="commandNote" class="mt-4" />
 		<Dialog :model-value="!!confirmTarget" :options="{ title: 'Confirm node action', size: 'sm' }" @update:model-value="(v: boolean) => !v && (confirmTarget = null)">
 			<template #body-content>

@@ -26,7 +26,7 @@ const router = useRouter()
 // The link sits inside the settings dialog, which stays open across a route change.
 function openFirewall(): void {
 	settingsOpen.value = false
-	router.push(`/servers/${props.server.resource_id}/networking`)
+	router.push(`/vms/${props.server.resource_id}/networking`)
 }
 
 async function toggle(enabled: boolean): Promise<void> {

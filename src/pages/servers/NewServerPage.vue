@@ -1,519 +1,159 @@
 <script setup lang="ts">
-import { Alert, Button, Select, TabButtons, Tabs, TextInput } from 'frappe-ui'
-import { computed, ref, watch } from 'vue'
-import PaymentMethodFlow from '@/components/billing/PaymentMethodFlow.vue'
-import ChoiceCards from '@/components/common/ChoiceCards.vue'
-import ContactSupportLink from '@/components/common/ContactSupportLink.vue'
-import AppInputs from '@/components/servers/AppInputs.vue'
-import AppSelector from '@/components/servers/AppSelector.vue'
-import CreateServerButton from '@/components/servers/CreateServerButton.vue'
-import CreationStatusPanel from '@/components/servers/CreationStatusPanel.vue'
-import ImageOfferingSelector from '@/components/servers/ImageOfferingSelector.vue'
-import PlanGroup from '@/components/servers/PlanGroup.vue'
-import ServerMap from '@/components/servers/ServerMap.vue'
-import ServerNetworkOptions from '@/components/servers/ServerNetworkOptions.vue'
-import ServerSummary from '@/components/servers/ServerSummary.vue'
-import SpendingLimitNotice from '@/components/servers/SpendingLimitNotice.vue'
-import SSHKeysField from '@/components/servers/SSHKeysField.vue'
+import { Alert, Button, ScrollArea, Select, TextInput } from 'frappe-ui'
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { kotoApi, type NodeSummary } from '@/api/kotoV1'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
-import { useServerCreation } from '@/composables/useServerCreation'
-import { features } from '@/lib/features'
-import { flagEmoji, regionLabel } from '@/lib/serverMap'
-import { getCreationStage } from '@/lib/status'
-import type { ActionStatus } from '@/types/serverCreation'
 
-const {
-	router,
-	regions,
-	loading,
-	name,
-	selectedRegion,
-	selectedRegionRow,
-	selectRegion,
-	markers,
-	selectedPlan,
-	composedConfig,
-	groups,
-	rateCard,
-	available,
-	currency,
-	capacity,
-	includedTransferGigabytes,
-	plansLoading,
-	plansError,
-	reloadPlans,
-	hasTabs,
-	classTabs,
-	activeTab,
-	flatPresets,
-	flatProfile,
-	designableProfile,
-	nothingToShow,
-	regionFull,
-	bracketExhausted,
-	summary,
-	canSubmit,
-	submit,
-	nameError,
-	paymentMethodRequired,
-	welcomeCredit,
-	source,
-	snapshotName,
-	snapshotOptions,
-	snapshotsLoading,
-	snapshotsError,
-	reloadSnapshots,
-	offering,
-	offeringOptions,
-	apps,
-	isApp,
-	app,
-	appRequirements,
-	appAnswers,
-	appRequirementsLoading,
-	appRequirementsError,
-	reloadAppRequirements,
-	imageId,
-	image,
-	imageOptions,
-	imagesLoading,
-	imagesError,
-	reloadImages,
-	sshKeyIds,
-	hasPublicIpv4,
-	ipv4PriceLabel,
-	hasPublicIpv6,
-	isFirewallEnabled,
-	action,
-	retry,
-	editSettings,
-	checkNow,
-	checking,
-	lastCheckedAt,
-	stalled,
-	submitting,
-	submitError,
-} = useServerCreation()
-
-const paymentFlow = ref<InstanceType<typeof PaymentMethodFlow> | null>(null)
-
+// New microVM form. Fields map to the agent vm.create executor
+// (agent_wire.go): name, image, vcpus, memory_megabytes,
+// disk_gigabytes, project, labels. node_id routes in Central.
+// Ports, env, command, and jailer flags have no executor support
+// yet, so the form holds no such fields.
+const router = useRouter()
 const { setBreadcrumbs } = useBreadcrumbs()
 setBreadcrumbs([
-	{ label: 'Servers', route: { path: '/servers' } },
-	{ label: 'New server' },
+	{ label: 'Virtual Machines', route: { path: '/vms' } },
+	{ label: 'New VM' },
 ])
 
-const selectedRegionName = computed(() =>
-	selectedRegionRow.value ? regionLabel(selectedRegionRow.value) : '',
-)
+const nodes = ref<NodeSummary[]>([])
+const images = ref<string[]>([])
+const busy = ref(false)
+const error = ref('')
+const form = ref({
+	name: '',
+	node_id: '',
+	image: 'nginx:alpine',
+	vcpus: '1',
+	memory_megabytes: '256',
+	disk_gigabytes: '1',
+	project: 'default',
+	labels: '',
+})
 
-const regionOptions = computed(() =>
-	regions.value.map((r) => ({
-		label: regionLabel(r),
-		value: r.region,
-		description: r.reachable ? undefined : 'Unreachable',
-	})),
-)
-const regionFlags = computed(() =>
-	Object.fromEntries(
-		regions.value.map((r) => [r.region, flagEmoji(r.country_code)]),
-	),
-)
+const nodeOptions = computed(() => [
+	{ label: 'Any connected node', value: '' },
+	...nodes.value
+		.filter((n) => n.status === 'Connected' && !n.cordoned)
+		.map((n) => ({ label: `${n.name} (${n.region})`, value: n.id })),
+])
+const imageOptions = computed(() => {
+	const known = ['nginx:alpine', 'nginx:latest', 'alpine:3.20', 'node:22-alpine']
+	return [...new Set([...images.value, ...known])].map((ref) => ({ label: ref, value: ref }))
+})
 
-// A stopped request hands the button's place to the alert with its next step.
-const isCreationMoving = computed(
-	() => !action.value || getCreationStage(action.value.status) !== null,
-)
-// The button fades out after a request stops, so it keeps the last moving status.
-const movingStatus = ref<ActionStatus['status'] | null>(null)
-// Scheduler preview: Central picks a connected node in the region with
-// enough free capacity. The create call still runs the real placement.
-const scheduledNode = ref<NodeSummary | null>(null)
-const scheduleError = ref('')
-watch(
-	[selectedRegion, composedConfig, summary],
-	async () => {
-		scheduledNode.value = null
-		scheduleError.value = ''
-		const region = selectedRegion.value
-		if (!region) return
-		const size = composedConfig.value
-			? {
-					vcpus: composedConfig.value.vcpus,
-					memory_megabytes: composedConfig.value.memory_gb * 1024,
-					disk_gigabytes: composedConfig.value.disk_gb,
-				}
-			: null
-		if (!size) return
-		try {
-			const data = await kotoApi<{ node: NodeSummary }>('/schedule', {
-				method: 'POST',
-				body: { region, ...size },
-			})
-			scheduledNode.value = data.node
-		} catch (e) {
-			scheduleError.value = e instanceof Error ? e.message : 'No node can take this VM.'
-		}
-	},
-	{ immediate: true },
-)
+onMounted(async () => {
+	try {
+		const [nodeData, imageData] = await Promise.all([
+			kotoApi<{ nodes: NodeSummary[] }>('/nodes'),
+			kotoApi<{ images: any[] }>('/images').catch(() => ({ images: [] })),
+		])
+		nodes.value = nodeData.nodes
+		const connected = nodeData.nodes.filter((n) => n.status === 'Connected')
+		if (connected.length === 1) form.value.node_id = connected[0].id
+		images.value = (imageData.images ?? [])
+			.map((img: any) => String(img.ref || img.offering || ''))
+			.filter(Boolean)
+	} catch (e) {
+		error.value = e instanceof Error ? e.message : 'Failed to load nodes'
+	}
+})
 
-watch(
-	() => action.value?.status ?? null,
-	(status) => {
-		if (!status || getCreationStage(status) !== null)
-			movingStatus.value = status
-	},
-	{ immediate: true },
-)
+function parseLabels(text: string): Record<string, string> {
+	const out: Record<string, string> = {}
+	for (const part of text.split(',')) {
+		const [k, ...rest] = part.split('=')
+		if (k?.trim() && rest.length) out[k.trim()] = rest.join('=').trim()
+	}
+	return out
+}
+
+async function create() {
+	busy.value = true
+	error.value = ''
+	try {
+		const name = form.value.name.trim()
+		if (!name) throw new Error('VM name is required.')
+		if (!form.value.image.trim()) throw new Error('Image is required.')
+		const node = nodes.value.find((n) => n.id === form.value.node_id)
+		const data = await kotoApi<any>('/vms', {
+			method: 'POST',
+			body: {
+				name,
+				node_id: form.value.node_id || undefined,
+				region: node?.region || undefined,
+				image: form.value.image.trim(),
+				vcpus: Math.max(1, Number(form.value.vcpus) || 1),
+				memory_megabytes: Math.max(128, Number(form.value.memory_megabytes) || 256),
+				disk_gigabytes: Math.max(1, Number(form.value.disk_gigabytes) || 1),
+				project: form.value.project.trim() || 'default',
+				labels: parseLabels(form.value.labels),
+			},
+		})
+		const vmId = data.vm?.resource_id || name
+		router.push(`/vms/${vmId}`)
+	} catch (e) {
+		error.value = e instanceof Error ? e.message : 'Failed to create VM'
+	} finally {
+		busy.value = false
+	}
+}
 </script>
 
 <template>
-	<div class="scrollbar-none h-full overflow-y-auto">
-		<Teleport defer to="#header-actions">
-			<Button label="Cancel" @click="router.push('/servers')" />
-		</Teleport>
-
-		<div class="flex flex-col-reverse lg:flex-row">
-			<div class="vt-server-form w-full p-4 md:p-6 lg:w-1/2">
-				<p v-if="loading" class="text-p-sm text-ink-gray-5">Loading regions…</p>
-				<p v-else-if="!regions.length" class="text-p-sm text-ink-gray-5">
-					No regions are accepting new servers right now. Try again later, or
-					<ContactSupportLink :context="{ Topic: 'New server' }" />.
-				</p>
-
-				<div v-else class="space-y-8">
-					<Alert
-						v-if="scheduledNode"
-						theme="green"
-						:title="`Scheduler node: ${scheduledNode.name}`"
-						:description="`${scheduledNode.region_display_name} · ${scheduledNode.vm_count} VMs · ${scheduledNode.status}`"
-					/>
-					<Alert
-						v-else-if="scheduleError"
-						theme="orange"
-						title="No scheduler node yet"
-						:description="scheduleError"
-					/>
-					<Alert
-						v-if="paymentMethodRequired"
-						title="Add a payment method to create servers"
-						icon="lucide-credit-card"
-						:description="
-							welcomeCredit
-								? `Servers are billed monthly. Add a payment method to get ${welcomeCredit}.`
-								: 'Servers are billed monthly to your payment method.'
-						"
-						:primary-action="{
-							label: 'Add payment method',
-							onClick: () => paymentFlow?.start(),
-						}"
-					/>
-
-					<section class="grid gap-3 md:grid-cols-2">
-						<TextInput
-							v-focus
-							v-model="name"
-							label="Name"
-							required
-							:error="nameError"
-							size="md"
-							placeholder="e.g. Acme Production"
-							:maxlength="60"
-						/>
-					</section>
-
-					<section class="space-y-3">
-						<h2 class="text-base-semibold text-ink-gray-8">Image</h2>
-						<TabButtons
-							v-if="snapshotOptions.length > 1 || source === 'snapshot'"
-							v-model="source"
-							:options="[
-								{ label: 'Image', value: 'image' },
-								{ label: 'Snapshot', value: 'snapshot' },
-							]"
-						/>
-						<template v-if="source === 'snapshot'">
-							<p
-								v-if="snapshotsLoading"
-								role="status"
-								class="text-p-sm text-ink-gray-5"
-							>
-								Loading snapshots…
-							</p>
-							<Alert
-								v-else-if="snapshotsError"
-								theme="red"
-								title="Couldn't load snapshots"
-								:description="snapshotsError"
-								:primary-action="{ label: 'Retry snapshots', onClick: reloadSnapshots }"
-							/>
-							<p
-								v-else-if="snapshotOptions.length < 2"
-								class="text-p-sm text-ink-gray-5"
-							>
-								No snapshots are available in this region. Select another
-								region, or choose Image to create a server without a snapshot.
-							</p>
-							<Select
-								v-else
-								v-model="snapshotName"
-								label="Snapshot"
-								size="md"
-								:options="snapshotOptions"
-							/>
-						</template>
-						<template v-else>
-							<ImageOfferingSelector
-								v-if="offeringOptions.length || (!imagesLoading && !imagesError)"
-								v-model="offering"
-								:options="offeringOptions"
-								:disabled="imagesLoading || !selectedRegion"
-							/>
-							<p
-								v-if="imagesLoading"
-								role="status"
-								class="text-p-sm text-ink-gray-5"
-							>
-								Loading regional images…
-							</p>
-							<Alert
-								v-else-if="imagesError"
-								theme="red"
-								title="Couldn't load images"
-								:description="imagesError"
-								:primary-action="{ label: 'Retry images', onClick: reloadImages }"
-							/>
-							<template v-else-if="isApp">
-								<p v-if="!apps.length" class="text-p-sm text-ink-gray-5">
-									No apps are available in this region yet. Select another image
-									or region.
-								</p>
-								<template v-else>
-									<h3 class="pt-2 text-sm-medium text-ink-gray-6">App</h3>
-									<AppSelector v-model="imageId" :apps="apps" />
-								</template>
-							</template>
-							<p
-								v-else-if="imageOptions.length < 2"
-								class="text-p-sm text-ink-gray-5"
-							>
-								This image has no build in this region. Select another image or
-								region.
-							</p>
-						</template>
-						<div class="grid gap-3 md:grid-cols-2">
-							<Select
-								v-if="source === 'image' && !isApp && imageOptions.length > 1"
-								v-model="imageId"
-								label="Image build"
-								size="md"
-								:options="imageOptions"
-							/>
-							<SSHKeysField v-if="image" v-model="sshKeyIds" />
-						</div>
-					</section>
-
-					<section v-if="app" class="space-y-3">
-						<h2 class="text-base-semibold text-ink-gray-8">
-							{{ app.title }}
-							settings
-						</h2>
-						<p
-							v-if="appRequirementsLoading"
-							role="status"
-							class="text-p-sm text-ink-gray-5"
-						>
-							Loading app settings…
-						</p>
-						<Alert
-							v-else-if="appRequirementsError"
-							theme="red"
-							title="Couldn't load app settings"
-							:description="appRequirementsError"
-							:primary-action="{
-								label: 'Retry settings',
-								onClick: reloadAppRequirements,
-							}"
-						/>
-						<p
-							v-else-if="!appRequirements?.inputs.length"
-							class="text-p-sm text-ink-gray-5"
-						>
-							This app needs no settings.
-						</p>
-						<AppInputs
-							v-else
-							v-model="appAnswers"
-							:inputs="appRequirements.inputs"
-						/>
-					</section>
-
-					<section
-						v-if="
-							image &&
-							(features.publicIpv4 || features.publicIpv6 || features.firewall)
-						"
-					>
-						<h2 class="mb-3 text-base-semibold text-ink-gray-8">Network</h2>
-						<ServerNetworkOptions
-							v-model:has-public-ipv4="hasPublicIpv4"
-							:ipv4-price-label="ipv4PriceLabel"
-							v-model:has-public-ipv6="hasPublicIpv6"
-							v-model:is-firewall-enabled="isFirewallEnabled"
-						/>
-					</section>
-
-					<section>
-						<div class="mb-3 flex items-center justify-between gap-3">
-							<h2 class="text-base-semibold text-ink-gray-8">Region</h2>
-							<span class="text-xs text-ink-gray-5"
-								>Or select a region on the map</span
-							>
-						</div>
-						<ChoiceCards
-							:model-value="selectedRegion"
-							:options="regionOptions"
-							label="Region"
-							@update:model-value="selectRegion"
-						>
-							<template #icon="{ option }">
-								<span class="text-xl" aria-hidden="true">
-									{{ regionFlags[option.value] }}
-								</span>
-							</template>
-						</ChoiceCards>
-					</section>
-
-					<section>
-						<div class="mb-3 flex items-center justify-between gap-3">
-							<h2 class="text-base-semibold text-ink-gray-8">Plan</h2>
-							<span class="text-xs text-ink-gray-5">Resize anytime</span>
-						</div>
-						<p v-if="!image" class="text-p-sm text-ink-gray-5">
-							{{ source === 'snapshot'
-									? 'Select a snapshot to see compatible plans.'
-									: isApp
-										? 'Select an app to see compatible plans.'
-										: 'Select an image build to see compatible plans.' }}
-						</p>
-						<p v-else-if="plansLoading" class="text-p-sm text-ink-gray-5">
-							Loading plans…
-						</p>
-
-						<Alert
-							v-else-if="plansError"
-							theme="red"
-							title="Plans aren't available for this image"
-							:description="plansError"
-							:primary-action="{ label: 'Retry plans', onClick: reloadPlans }"
-						/>
-
-						<Alert
-							v-else-if="regionFull"
-							theme="amber"
-							title="This region is at capacity"
-							:description="
-								[
-									`${selectedRegionName} can't fit a new server right now.`,
-									'Try another region, or check back shortly.',
-									'Capacity frees up as machines are removed.',
-								].join(' ')
-							"
-						/>
-
-						<SpendingLimitNotice
-							v-else-if="bracketExhausted || nothingToShow"
-							:exhausted="bracketExhausted"
-							:available="available"
-							:currency="currency"
-						/>
-
-						<Tabs v-else-if="hasTabs" v-model="activeTab" :tabs="classTabs">
-							<template #tab-panel="{ tab }">
-								<PlanGroup
-									class="pt-4"
-									:presets="groups[tab.value] ?? []"
-									:profile="designableProfile(String(tab.value))"
-									:rate-card="rateCard"
-									:available="available ?? 0"
-									:currency="currency ?? 'USD'"
-									:capacity="capacity"
-									:included-transfer-gigabytes="includedTransferGigabytes"
-									v-model:selected-plan="selectedPlan"
-									v-model:composed-config="composedConfig"
-								/>
-							</template>
-						</Tabs>
-
-						<PlanGroup
-							v-else
-							:presets="flatPresets"
-							:profile="flatProfile"
-							:rate-card="rateCard"
-							:available="available ?? 0"
-							:currency="currency ?? 'USD'"
-							:capacity="capacity"
-							:included-transfer-gigabytes="includedTransferGigabytes"
-							v-model:selected-plan="selectedPlan"
-							v-model:composed-config="composedConfig"
-						/>
-					</section>
+	<ScrollArea class="h-full">
+		<div class="mx-auto w-full max-w-2xl p-4 md:p-6">
+			<h1 class="text-xl font-semibold text-ink-gray-9">New VM</h1>
+			<p class="mt-1 text-p-sm text-ink-gray-6">
+				Create a Firecracker microVM on a connected node. The node agent runs
+				<code class="font-mono text-xs">koto run -d</code> with these values.
+			</p>
+			<Alert v-if="error" theme="red" title="Could not create VM" :description="error" class="mt-4" />
+			<div class="mt-6 space-y-4">
+				<div>
+					<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Name</label>
+					<TextInput v-model="form.name" placeholder="web" />
+				</div>
+				<div>
+					<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Node</label>
+					<Select v-model="form.node_id" :options="nodeOptions" />
+				</div>
+				<div>
+					<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Image</label>
+					<Select v-model="form.image" :options="imageOptions" />
+					<TextInput v-model="form.image" placeholder="nginx:alpine" class="mt-2" />
+					<p class="mt-1 text-p-xs text-ink-gray-5">Pick a known image or type any OCI reference.</p>
+				</div>
+				<div class="grid gap-3 sm:grid-cols-3">
+					<div>
+						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">vCPUs</label>
+						<TextInput v-model="form.vcpus" type="number" />
+					</div>
+					<div>
+						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Memory MiB</label>
+						<TextInput v-model="form.memory_megabytes" type="number" />
+					</div>
+					<div>
+						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Disk GiB</label>
+						<TextInput v-model="form.disk_gigabytes" type="number" />
+					</div>
+				</div>
+				<div class="grid gap-3 sm:grid-cols-2">
+					<div>
+						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Project</label>
+						<TextInput v-model="form.project" placeholder="default" />
+					</div>
+					<div>
+						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Labels</label>
+						<TextInput v-model="form.labels" placeholder="app=web, tier=front" />
+					</div>
 				</div>
 			</div>
-
-			<div
-				class="flex flex-col border-b border-outline-gray-1 lg:sticky lg:top-0 lg:h-[calc(100dvh-3rem)] lg:w-1/2 lg:self-start lg:border-b-0 lg:border-l"
-			>
-				<div
-					class="vt-server-map relative m-2 h-72 overflow-hidden rounded-6 border border-outline-gray-1 lg:h-auto lg:flex-1"
-				>
-					<ServerMap
-						:interactive="false"
-						:markers="markers"
-						:selected-id="selectedRegion"
-						@select="selectRegion"
-					/>
-				</div>
-				<ServerSummary class="vt-server-summary" v-bind="summary">
-					<div class="space-y-3">
-						<Alert
-							v-if="submitError && !action"
-							theme="red"
-							title="We couldn't create this server"
-							:description="submitError"
-						/>
-						<div class="relative">
-							<Transition
-								leave-active-class="transition duration-150 ease-out"
-								leave-to-class="scale-[0.98] opacity-0 blur-[2px]"
-							>
-								<CreateServerButton
-									v-if="isCreationMoving"
-									:status="movingStatus"
-									:region-label="selectedRegionName"
-									:submitting="submitting && !action"
-									:disabled="!canSubmit"
-									@create="submit"
-								/>
-							</Transition>
-							<CreationStatusPanel
-								:action="action"
-								:checking="checking"
-								:retrying="submitting"
-								:stalled="stalled"
-								:last-checked-at="lastCheckedAt"
-								:check-error="submitError"
-								@check="checkNow"
-								@retry="retry"
-								@edit="editSettings"
-							/>
-						</div>
-					</div>
-				</ServerSummary>
+			<div class="mt-6 flex justify-end gap-2">
+				<Button label="Cancel" @click="router.push('/vms')" />
+				<Button variant="solid" label="Create VM" :loading="busy" @click="create" />
 			</div>
 		</div>
-		<PaymentMethodFlow ref="paymentFlow" />
-	</div>
+	</ScrollArea>
 </template>

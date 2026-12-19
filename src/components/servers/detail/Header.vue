@@ -213,7 +213,7 @@ const menu = computed(() => {
 						text="Your team's WireGuard VPN devices reach this server at its private address."
 					>
 						<RouterLink
-							:to="`/servers/${server.resource_id}/access`"
+							:to="`/vms/${server.resource_id}/access`"
 							class="shrink-0 rounded-full focus-visible:ring-2 focus-visible:ring-outline-gray-3"
 						>
 							<Badge label="VPN" theme="blue">

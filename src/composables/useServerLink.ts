@@ -87,7 +87,7 @@ export function useServerLink(
 			if (typeof audience !== 'string' || !audience || !team) return
 			const action = String(route.query.action ?? '') as ServerLinkAction
 			// Drop the link so a refresh or back does not open it again.
-			router.replace({ path: '/servers', query: {} })
+			router.replace({ path: '/nodes', query: {} })
 			open(audience, action)
 		},
 		{ immediate: true },

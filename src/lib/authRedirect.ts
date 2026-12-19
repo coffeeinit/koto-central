@@ -1,7 +1,7 @@
 import type { LocationQuery, LocationQueryRaw } from 'vue-router'
 import { queryString } from '@/lib/auth'
 
-const DEFAULT_DASHBOARD = '/dashboard/servers'
+const DEFAULT_DASHBOARD = '/dashboard/nodes'
 const PRODUCT_ONBOARDING = '/dashboard/onboarding/site'
 
 /** Where to land once signed in: the requested page, the product onboarding, or the console. */

@@ -78,7 +78,7 @@ function submitSignUp() {
 					<Button
 						class="w-full"
 						size="md"
-						route="/servers"
+						route="/nodes"
 						label="Open Koto Cloud"
 					/>
 				</template>

@@ -84,11 +84,13 @@ function switchTeam(name: string | null): void {
 	}
 
 	const path = window.location.pathname
-	if (
-		path.startsWith('/dashboard/servers/') &&
-		path !== '/dashboard/servers/snapshots'
+	if (path.startsWith('/dashboard/vms/')) {
+		window.location.replace('/dashboard/vms')
+	} else if (
+		path.startsWith('/dashboard/nodes/') &&
+		path !== '/dashboard/nodes/snapshots'
 	) {
-		window.location.replace('/dashboard/servers')
+		window.location.replace('/dashboard/nodes')
 	} else if (path.startsWith('/dashboard/object-storage/')) {
 		window.location.replace('/dashboard/object-storage')
 	} else {

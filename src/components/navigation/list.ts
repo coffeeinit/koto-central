@@ -61,13 +61,13 @@ export const sidebarSections = computed<SidebarSection[]>(() => {
 				{
 					label: 'Nodes',
 					icon: 'lucide-server',
-					to: '/servers',
+					to: '/nodes',
 					condition: canViewServers.value,
 				},
 				{
 					label: 'New VM',
 					icon: 'lucide-plus',
-					to: '/servers/new',
+					to: '/vms/new',
 					condition: canViewServers.value,
 				},
 				{

@@ -38,7 +38,7 @@ async function onArchive(): Promise<void> {
 	if (await archiveTeam()) {
 		archiveTarget.value = null
 		settingsOpen.value = false
-		router.push('/servers')
+		router.push('/nodes')
 	}
 }
 

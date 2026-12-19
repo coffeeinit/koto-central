@@ -44,7 +44,7 @@ function continueToSnapshot() {
 
 function viewServers() {
 	open.value = false
-	router.push('/servers')
+	router.push('/nodes')
 }
 </script>
 

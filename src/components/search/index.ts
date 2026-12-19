@@ -79,7 +79,7 @@ export function useSearchIndex() {
 				name: 'New server',
 				description: 'Provision a server',
 				icon: 'lucide-plus',
-				route: '/servers/new',
+				route: '/vms/new',
 			})
 		}
 		if (canManageMembers.value) {
@@ -139,7 +139,7 @@ export function useSearchIndex() {
 					onSelect:
 						canOpenConsole.value && !server.is_access_locked
 							? () => openServer(server)
-							: () => void router.push(`/servers/${server.resource_id}`),
+							: () => void router.push(`/vms/${server.resource_id}`),
 				})),
 			}
 		}
@@ -165,7 +165,7 @@ export function useSearchIndex() {
 				// The server page opens the dialog or confirmation for this action.
 				else
 					void router.push({
-						path: `/servers/${server.resource_id}`,
+						path: `/vms/${server.resource_id}`,
 						query: verb === 'overview' ? {} : { action: verb },
 					})
 			}

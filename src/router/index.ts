@@ -1,5 +1,5 @@
 import { nextTick } from 'vue'
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { useAuth } from '@/composables/useAuth'
 import { useSession } from '@/composables/useSession'
 import { fetchBillingSetup } from '@/data/billingSetup'
@@ -12,7 +12,7 @@ import {
 import { features } from '@/lib/features'
 import { __ } from '@/lib/translate'
 
-const routes = [
+const routes: RouteRecordRaw[] = [
 	{
 		path: '/login',
 		name: 'Login',
@@ -88,11 +88,18 @@ const routes = [
 				meta: { title: 'Cluster Settings' },
 			},
 			{
-				// Servers now means nodes: machines grouped by region. VMs have
-				// their own flat list page because one node holds many VMs.
-				path: 'servers',
-				name: 'Servers',
+				// Nodes are machines grouped by region. VMs have their own
+				// flat list page because one node holds many VMs.
+				path: 'nodes',
+				name: 'Nodes',
 				component: () => import('@/pages/servers/NodesPage.vue'),
+				meta: { title: 'Nodes' },
+			},
+			{ path: 'servers', redirect: '/nodes' },
+			{
+				path: 'nodes/:id/:tab(overview|vms|metrics|logs|events|settings)?',
+				name: 'Node',
+				component: () => import('@/pages/servers/NodePage.vue'),
 				meta: { title: 'Nodes' },
 			},
 			{
@@ -163,20 +170,30 @@ const routes = [
 				meta: { title: 'Tokens & Pairing' },
 			},
 			{
-				path: 'servers/new',
+				path: 'vms/new',
 				name: 'NewServer',
 				component: () => import('@/pages/servers/NewServerPage.vue'),
 				meta: { title: 'New VM' },
 			},
+			{ path: 'servers/new', redirect: '/vms/new' },
 			{
-				path: 'servers/:id/:tab(overview|console|logs|metrics|snapshots|network|events|settings|firecracker|storage|networking|access|activity)?',
+				// VM detail lives under /vms. /nodes is the Nodes list.
+				path: 'vms/:id/:tab(overview|console|logs|metrics|snapshots|network|events|settings|firecracker|storage|networking|access|activity)?',
 				name: 'Server',
 				component: () => import('@/pages/servers/ServerPage.vue'),
 				meta: { title: 'Virtual Machines' },
 			},
 			{
+				// Old VM detail links keep working.
+				path: 'servers/:id/:tab(overview|console|logs|metrics|snapshots|network|events|settings|firecracker|storage|networking|access|activity)?',
+				redirect: (to) => ({
+					path: `/vms/${to.params.id}${to.params.tab ? `/${to.params.tab}` : ''}`,
+					query: to.query,
+				}),
+			},
+			{
 				path: 'llm',
-				redirect: '/servers',
+				redirect: '/nodes',
 			},
 			{
 				path: 'object-storage',
@@ -317,10 +334,10 @@ router.beforeEach(async (to) => {
 			? to.meta.feature
 			: [to.meta.feature]
 		if (required.some((flag) => !features[flag as keyof typeof features]))
-			return '/servers'
+			return '/nodes'
 	}
 
-	if (to.path.startsWith('/onboarding') && !productSignup) return '/servers'
+	if (to.path.startsWith('/onboarding') && !productSignup) return '/nodes'
 
 	// Warm the billing-profile completeness cache for the active team, non-blocking
 	// (mirrors the legacy guard): money-moving actions gate on it via

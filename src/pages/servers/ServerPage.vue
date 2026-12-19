@@ -174,7 +174,7 @@ watch(
 	() => server.value?.title,
 	(title) =>
 		setBreadcrumbs([
-			{ label: 'Virtual Machines', route: { path: '/servers' } },
+			{ label: 'Virtual Machines', route: { path: '/vms' } },
 			{ label: title || resourceId.value },
 		]),
 	{ immediate: true },
@@ -243,7 +243,7 @@ const {
 	pendingTerminate,
 	terminateError,
 	confirmTerminate: terminate,
-} = useTerminateServer(() => router.push('/servers'))
+} = useTerminateServer(() => router.push('/vms'))
 
 // Search sends people here with ?action= to finish an action that needs this page's
 // dialog or confirmation. The server routes still check every action.
@@ -300,7 +300,7 @@ watch(
 				description="It may have been terminated, or it belongs to another team."
 			>
 				<template #action>
-					<Button label="Back to servers" route="/servers" />
+					<Button label="Back to virtual machines" route="/vms" />
 				</template>
 			</EmptyState>
 

@@ -457,7 +457,7 @@ export function useServerCreation() {
 			// A team switch or a reset during the read clears the action. Then the redirect no longer applies.
 			if (isLeaving || action.value?.status !== 'Succeeded') return
 			operation.reset()
-			router.replace(created ? `/servers/${created}` : '/servers')
+			router.replace(created ? `/vms/${created}` : '/vms')
 		},
 	)
 
