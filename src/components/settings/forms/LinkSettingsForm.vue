@@ -454,8 +454,8 @@ defineExpose({ openNewToken: () => (newTokenOpen.value = true), openAddHost: () 
 	</div>
 
 	<!-- Generate Central Token Dialog -->
-	<Dialog v-model="newTokenOpen" :options="{ title: 'Generate Central API Token', size: 'md' }">
-		<template #body-content>
+	<Dialog v-model="newTokenOpen" title="Generate Central API Token" size="md">
+		<template #default>
 			<div class="space-y-4">
 				<div>
 					<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Token label</label>
@@ -488,8 +488,8 @@ defineExpose({ openNewToken: () => (newTokenOpen.value = true), openAddHost: () 
 	</Dialog>
 
 	<!-- Link Koto Host Dialog -->
-	<Dialog v-model="addHostOpen" :options="{ title: 'Link Koto Host Daemon', size: 'md' }">
-		<template #body-content>
+	<Dialog v-model="addHostOpen" title="Link Koto Host Daemon" size="md">
+		<template #default>
 			<div class="space-y-4">
 				<div>
 					<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Host name</label>

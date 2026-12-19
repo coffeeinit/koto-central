@@ -334,8 +334,8 @@ async function confirmClone() {
 		</div>
 
 		<!-- Create Volume Dialog -->
-		<Dialog v-model="createOpen" :options="{ title: 'Create Persistent Volume', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="createOpen" title="Create Persistent Volume" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Volume name</label>
@@ -371,10 +371,10 @@ async function confirmClone() {
 		<!-- Attach Volume Dialog -->
 		<Dialog
 			:model-value="!!attachTarget"
-			:options="{ title: `Attach ${attachTarget?.name || ''}`, size: 'md' }"
+			:title="`Attach ${attachTarget?.name || ''}`" size="md"
 			@update:model-value="(v: boolean) => !v && (attachTarget = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Target Virtual Machine</label>
@@ -397,10 +397,10 @@ async function confirmClone() {
 		<!-- Resize Volume Dialog -->
 		<Dialog
 			:model-value="!!resizeTarget"
-			:options="{ title: `Resize ${resizeTarget?.name || ''}`, size: 'sm' }"
+			:title="`Resize ${resizeTarget?.name || ''}`" size="sm"
 			@update:model-value="(v: boolean) => !v && (resizeTarget = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div class="space-y-2">
 					<p class="text-p-sm text-ink-gray-6">Current size: {{ resizeTarget?.size_gb }} GiB (grow only).</p>
 					<TextInput v-model="resizeGb" placeholder="40" />
@@ -417,10 +417,10 @@ async function confirmClone() {
 		<!-- Clone Volume Dialog -->
 		<Dialog
 			:model-value="!!cloneTarget"
-			:options="{ title: `Clone ${cloneTarget?.name || ''}`, size: 'sm' }"
+			:title="`Clone ${cloneTarget?.name || ''}`" size="sm"
 			@update:model-value="(v: boolean) => !v && (cloneTarget = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div>
 					<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Cloned volume name</label>
 					<TextInput v-model="cloneName" />

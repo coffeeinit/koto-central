@@ -288,8 +288,8 @@ async function copyJoinCommand() {
 		</div>
 
 		<Alert v-if="commandNote" theme="gray" title="Node command" :description="commandNote" class="mt-4" />
-		<Dialog :model-value="!!confirmTarget" :options="{ title: 'Confirm node action', size: 'sm' }" @update:model-value="(v: boolean) => !v && (confirmTarget = null)">
-			<template #body-content>
+		<Dialog :model-value="!!confirmTarget" title="Confirm node action" size="sm" @update:model-value="(v: boolean) => !v && (confirmTarget = null)">
+			<template #default>
 				<p class="text-p-sm text-ink-gray-7">
 					Run {{ confirmTarget?.action }} on {{ confirmTarget?.node.name }}? This action needs confirm.
 				</p>
@@ -301,8 +301,8 @@ async function copyJoinCommand() {
 				</div>
 			</template>
 		</Dialog>
-		<Dialog v-model="addOpen" :options="{ title: 'Add node by IP', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="addOpen" title="Add node by IP" size="md">
+			<template #default>
 				<div class="space-y-4">
 					<p class="text-p-sm text-ink-gray-6">
 						Central probes the koto daemon at this address. The node then sends
@@ -352,8 +352,8 @@ async function copyJoinCommand() {
 				</div>
 			</template>
 		</Dialog>
-		<Dialog v-model="joinOpen" :options="{ title: 'Agent join token', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="joinOpen" title="Agent join token" size="md">
+			<template #default>
 				<div class="space-y-4">
 					<p class="text-p-sm text-ink-gray-6">
 						Create a one-time join token, then run the join command on the

@@ -635,8 +635,8 @@ async function createPort() {
 		</div>
 
 		<!-- Create Network Dialog -->
-		<Dialog v-model="netOpen" :options="{ title: 'Create Virtual Network', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="netOpen" title="Create Virtual Network" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Network name</label>
@@ -661,8 +661,8 @@ async function createPort() {
 		</Dialog>
 
 		<!-- Publish Port Dialog -->
-		<Dialog v-model="portOpen" :options="{ title: 'Publish Host Port to VM', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="portOpen" title="Publish Host Port to VM" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Virtual Machine</label>

@@ -343,8 +343,8 @@ async function runDeclarative(action: 'diff' | 'apply' | 'delete') {
 			</div>
 		</div>
 
-		<Dialog v-model="createOpen" :options="{ title: 'Create VM Preset', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="createOpen" title="Create VM Preset" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Preset name</label>

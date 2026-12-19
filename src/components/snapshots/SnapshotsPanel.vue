@@ -435,8 +435,8 @@ function cloneFromSnapshot() {
 		/>
 
 		<!-- Create Checkpoint Dialog -->
-		<Dialog v-model="checkpointOpen" :options="{ title: 'Create VM Checkpoint', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="checkpointOpen" title="Create VM Checkpoint" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div v-if="!server">
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Virtual Machine</label>
@@ -470,10 +470,10 @@ function cloneFromSnapshot() {
 		<!-- Firecracker v1.19.0-dev Snapshot Restore Dialog -->
 		<Dialog
 			:model-value="!!restoreTarget"
-			:options="{ title: `Restore Snapshot: ${restoreTarget?.title || ''}`, size: 'md' }"
+			:title="`Restore Snapshot: ${restoreTarget?.title || ''}`" size="md"
 			@update:model-value="(v: boolean) => !v && (restoreTarget = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div class="space-y-3">
 					<div class="grid gap-3 sm:grid-cols-2">
 						<div>

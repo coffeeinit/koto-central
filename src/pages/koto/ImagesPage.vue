@@ -683,8 +683,8 @@ async function runImageDiff() {
 		</div>
 
 		<!-- Pull / Build Image Dialog -->
-		<Dialog v-model="pullOpen" :options="{ title: pullMode === 'build' ? 'Build & Convert Rootfs' : 'Pull OCI Image', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="pullOpen" :title="pullMode === 'build' ? 'Build & Convert Rootfs' : 'Pull OCI Image'" size="md">
+			<template #default>
 				<div class="space-y-4">
 					<div>
 						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Image reference</label>
@@ -724,10 +724,10 @@ async function runImageDiff() {
 		<!-- Inspect & Mutate Image Dialog -->
 		<Dialog
 			:model-value="!!inspectImage"
-			:options="{ title: inspectImage ? inspectImage.ref : 'Image Details', size: 'lg' }"
+			:title="inspectImage ? inspectImage.ref : 'Image Details'" size="lg"
 			@update:model-value="(v: boolean) => !v && (inspectImage = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div v-if="inspectImage" class="space-y-4 text-p-sm">
 					<div class="grid gap-3 rounded-4 border border-outline-gray-1 bg-surface-gray-1/60 p-3 sm:grid-cols-3">
 						<div>
@@ -832,8 +832,8 @@ async function runImageDiff() {
 			</template>
 		</Dialog>
 
-		<Dialog v-model="loadOpen" :options="{ title: 'Load Image Bundle', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="loadOpen" title="Load Image Bundle" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<p class="text-p-sm text-ink-gray-6">Paste a saved bundle JSON, or its base64 form.</p>
 					<TextInput v-model="loadText" placeholder='{"format":"koto-image-bundle/v1",...}' />
@@ -848,8 +848,8 @@ async function runImageDiff() {
 		</Dialog>
 
 		<!-- Compare / Diff Images Dialog -->
-		<Dialog v-model="diffOpen" :options="{ title: 'Compare Images (koto image diff)', size: 'lg' }">
-			<template #body-content>
+		<Dialog v-model="diffOpen" title="Compare Images (koto image diff)" size="lg">
+			<template #default>
 				<div class="space-y-4">
 					<div class="grid gap-3 sm:grid-cols-2">
 						<div>
@@ -876,8 +876,8 @@ async function runImageDiff() {
 		</Dialog>
 
 		<!-- Add Kernel Dialog -->
-		<Dialog v-model="kernelOpen" :options="{ title: 'Add Linux Kernel', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="kernelOpen" title="Add Linux Kernel" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Kernel name</label>
@@ -906,8 +906,8 @@ async function runImageDiff() {
 		</Dialog>
 
 		<!-- Add Registry Dialog -->
-		<Dialog v-model="regOpen" :options="{ title: 'Add Container Registry', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="regOpen" title="Add Container Registry" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Registry alias</label>

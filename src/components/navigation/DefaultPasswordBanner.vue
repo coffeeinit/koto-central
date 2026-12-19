@@ -54,8 +54,8 @@ async function changePassword() {
 		</p>
 		<Button size="sm" variant="solid" label="Change password" @click="open = true" />
 	</div>
-	<Dialog v-model="open" :options="{ title: 'Change admin password', size: 'sm' }">
-		<template #body-content>
+	<Dialog v-model="open" title="Change admin password" size="sm">
+		<template #default>
 			<div class="space-y-4">
 				<p v-if="error" class="text-p-sm text-ink-red-7">{{ error }}</p>
 				<div>

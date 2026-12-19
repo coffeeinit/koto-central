@@ -243,8 +243,8 @@ function points(key: string, scale: (v: number, s: any) => number) {
 				</div>
 
 				<Alert v-if="commandNote" theme="gray" title="Node command" :description="commandNote" class="mt-4" />
-				<Dialog :model-value="!!confirmAction" :options="{ title: 'Confirm node action', size: 'sm' }" @update:model-value="(v: boolean) => !v && (confirmAction = '')">
-					<template #body-content>
+				<Dialog :model-value="!!confirmAction" title="Confirm node action" size="sm" @update:model-value="(v: boolean) => !v && (confirmAction = '')">
+					<template #default>
 						<p class="text-p-sm text-ink-gray-7">Run {{ confirmAction }} on {{ node.name }}? This action needs confirm.</p>
 					</template>
 					<template #actions>

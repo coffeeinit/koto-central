@@ -266,8 +266,8 @@ async function saveEditIface(clearRl = false) {
 			</ul>
 		</SettingsSection>
 
-		<Dialog v-model="ifaceDialog" :options="{ title: 'Attach Firecracker Network Interface', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="ifaceDialog" title="Attach Firecracker Network Interface" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div class="grid gap-3 sm:grid-cols-2">
 						<div>
@@ -312,10 +312,10 @@ async function saveEditIface(clearRl = false) {
 		<!-- Edit Rate Limit / MAC Dialog -->
 		<Dialog
 			:model-value="!!editIface"
-			:options="{ title: `Edit Interface: ${editIface?.iface_id || ''}`, size: 'md' }"
+			:title="`Edit Interface: ${editIface?.iface_id || ''}`" size="md"
 			@update:model-value="(v: boolean) => !v && (editIface = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Guest MAC (koto vm network-interface mac set)</label>

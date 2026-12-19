@@ -240,8 +240,8 @@ function openVm(vm: VmSummary) {
 				</div>
 			</div>
 			<Alert v-if="commandNote" theme="gray" title="Command" :description="commandNote" class="mt-4" />
-			<Dialog :model-value="!!deleteTarget" :options="{ title: 'Delete VM', size: 'sm' }" @update:model-value="(v: boolean) => !v && (deleteTarget = null)">
-				<template #body-content>
+			<Dialog :model-value="!!deleteTarget" title="Delete VM" size="sm" @update:model-value="(v: boolean) => !v && (deleteTarget = null)">
+				<template #default>
 					<p class="text-p-sm text-ink-gray-7">Delete VM {{ deleteTarget?.title || deleteTarget?.name }}? This action needs confirm.</p>
 				</template>
 				<template #actions>

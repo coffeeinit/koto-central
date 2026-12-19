@@ -274,8 +274,8 @@ async function growFs(d: DriveConfig) {
 			</div>
 		</SettingsSection>
 
-		<Dialog v-model="addOpen" :options="{ title: 'Attach Firecracker Drive', size: 'md' }">
-			<template #body-content>
+		<Dialog v-model="addOpen" title="Attach Firecracker Drive" size="md">
+			<template #default>
 				<div class="space-y-3">
 					<div>
 						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Drive ID</label>
@@ -330,10 +330,10 @@ async function growFs(d: DriveConfig) {
 		<!-- Drive Rate Limit Dialog -->
 		<Dialog
 			:model-value="!!rlTarget"
-			:options="{ title: `Drive Rate Limiter: ${rlTarget?.drive_id || ''}`, size: 'md' }"
+			:title="`Drive Rate Limiter: ${rlTarget?.drive_id || ''}`" size="md"
 			@update:model-value="(v: boolean) => !v && (rlTarget = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div class="grid gap-3 sm:grid-cols-2">
 					<div>
 						<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Bandwidth size (bytes/s)</label>
@@ -367,10 +367,10 @@ async function growFs(d: DriveConfig) {
 		<!-- Drive Resize Dialog -->
 		<Dialog
 			:model-value="!!resizeTarget"
-			:options="{ title: `Resize Drive: ${resizeTarget?.drive_id || ''}`, size: 'sm' }"
+			:title="`Resize Drive: ${resizeTarget?.drive_id || ''}`" size="sm"
 			@update:model-value="(v: boolean) => !v && (resizeTarget = null)"
 		>
-			<template #body-content>
+			<template #default>
 				<div class="space-y-2">
 					<p class="text-p-xs text-ink-gray-6">New drive size (MiB, grow only). Follow with Grow FS to expand guest filesystem.</p>
 					<TextInput v-model="resizeMib" />

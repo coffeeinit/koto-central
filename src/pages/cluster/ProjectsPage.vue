@@ -140,8 +140,8 @@ async function deleteProject() {
 				<p v-if="!groups.length" class="px-4 py-6 text-p-sm text-ink-gray-6">No VM groups yet.</p>
 			</div>
 
-			<Dialog v-model="createOpen" :options="{ title: 'New project', size: 'md' }">
-				<template #body-content>
+			<Dialog v-model="createOpen" title="New project" size="md">
+				<template #default>
 					<div class="space-y-4">
 						<div><label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Name</label><TextInput v-model="form.name" placeholder="web" /></div>
 						<div><label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Labels</label><TextInput v-model="form.labels" placeholder="team=core" /></div>
@@ -160,8 +160,8 @@ async function deleteProject() {
 					</div>
 				</template>
 			</Dialog>
-			<Dialog :model-value="!!deleteTarget" :options="{ title: 'Delete project', size: 'sm' }" @update:model-value="(v: boolean) => !v && (deleteTarget = null)">
-				<template #body-content>
+			<Dialog :model-value="!!deleteTarget" title="Delete project" size="sm" @update:model-value="(v: boolean) => !v && (deleteTarget = null)">
+				<template #default>
 					<p class="text-p-sm text-ink-gray-7">Delete project {{ deleteTarget?.name }}? VMs keep running.</p>
 				</template>
 				<template #actions>
