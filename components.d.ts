@@ -112,7 +112,6 @@ declare module 'vue' {
     ListView: typeof import('./src/components/common/list-view/ListView.vue')['default']
     ListViewPagination: typeof import('./src/components/common/list-view/ListViewPagination.vue')['default']
     ListViewState: typeof import('./src/components/common/list-view/ListViewState.vue')['default']
-    LucideChevronLeft: typeof import('~icons/lucide/chevron-left')['default']
     ManageRolesDialog: typeof import('./src/components/team/ManageRolesDialog.vue')['default']
     MapHealthStrips: typeof import('./src/components/servers/MapHealthStrips.vue')['default']
     MapHoverCard: typeof import('./src/components/servers/MapHoverCard.vue')['default']
