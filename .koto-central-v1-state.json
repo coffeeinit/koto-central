@@ -991,6 +991,6 @@
       ]
     }
   },
-  "auth_url": "",
-  "auth_secret_hash": ""
+  "auth_url": "http://127.0.0.1:3000",
+  "auth_secret_hash": "5db4550d95ef9295530fdd45bef01719:dfb1932d65a51fd7993432685fe153218767cdf02f7355e7910d822a904c7a60520c46c5d268c55475ba89f4422da5b4eabb5147004038c618a8bc668ad2689b"
 }

@@ -101,6 +101,24 @@ const routes = [
 				meta: { title: 'Presets & Apply' },
 			},
 			{
+				path: 'registry',
+				name: 'Registry',
+				component: () => import('@/pages/koto/RegistryPage.vue'),
+				meta: { title: 'Registry' },
+			},
+			{
+				path: 'build',
+				name: 'Build',
+				component: () => import('@/pages/koto/BuildPage.vue'),
+				meta: { title: 'Build & Compose' },
+			},
+			{
+				path: 'operations',
+				name: 'Operations',
+				component: () => import('@/pages/koto/OperationsPage.vue'),
+				meta: { title: 'Operations' },
+			},
+			{
 				path: 'host',
 				name: 'Host',
 				component: () => import('@/pages/koto/HostSystemPage.vue'),

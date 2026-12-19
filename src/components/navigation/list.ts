@@ -88,6 +88,24 @@ export const sidebarSections = computed<SidebarSection[]>(() => {
 					to: '/presets',
 					condition: isMember.value,
 				},
+				{
+					label: 'Registry',
+					icon: 'lucide-package',
+					to: '/registry',
+					condition: isMember.value,
+				},
+				{
+					label: 'Build & Compose',
+					icon: 'lucide-hammer',
+					to: '/build',
+					condition: isMember.value,
+				},
+				{
+					label: 'Operations',
+					icon: 'lucide-activity',
+					to: '/operations',
+					condition: isMember.value,
+				},
 			],
 		},
 
