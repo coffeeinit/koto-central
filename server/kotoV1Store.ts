@@ -111,6 +111,17 @@ export interface OciImageRecord {
   labels: Record<string, string>;
   annotations: Record<string, string>;
   created_at: string;
+  // Agent-synced image fields. Central-created records leave these
+  // unset; the images API fills null defaults for the UI.
+  name?: string;
+  registry?: string;
+  size_bytes?: number;
+  node_id?: string | null;
+  node_name?: string | null;
+  agent_image_id?: string;
+  source?: 'agent-sync' | 'central';
+  synced_at?: string | null;
+  created?: string;
 }
 
 export interface KernelRecord {
@@ -487,8 +498,9 @@ export function createDefaultVmConfig(
   };
 }
 
-// Empty state is the default. Sample hosts, tokens, images, and VMs load
-// only with KOTO_CENTRAL_SEED=1.
+// Empty state is the default. Sample hosts, tokens, and VMs load
+// only with KOTO_CENTRAL_SEED=1. Seed state holds no image rows;
+// images come from agent sync.
 function createV1EmptyState(): KotoV1State {
   const seed = createV1SeedState();
   return {
@@ -594,7 +606,7 @@ function createV1SeedState(): KotoV1State {
       memory_total_mib: 65536,
       memory_used_mib: 22528,
       disk_usage: {
-        images_mib: 1840,
+        images_mib: 0,
         volumes_mib: 40960,
         snapshots_mib: 1420,
         logs_mib: 94,
@@ -621,65 +633,7 @@ function createV1SeedState(): KotoV1State {
         { ts: now, source: 'network', level: 'INFO', message: 'Bridge br-koto0 (172.24.0.1/24) NAT masquerade active' },
       ],
     },
-    images: [
-      {
-        id: 'img-ubuntu-24.04-x86_64',
-        ref: 'ghcr.io/coffeeinit/koto-ubuntu:24.04',
-        tag: '24.04',
-        offering: 'ubuntu',
-        architecture: 'x86_64',
-        rootfs_format: 'ext4',
-        rootfs_size_mib: 512,
-        compressed_size_mib: 184,
-        digest: 'sha256:4a91f7e0c21b9d4c2d08f8d12b4e5a0f9a4b7d2c',
-        channel: 'stable',
-        verified: true,
-        mounted: false,
-        mount_path: null,
-        layers: ['sha256:base-ubuntu-24.04', 'sha256:koto-init-agent-1.0.0'],
-        labels: { os: 'ubuntu', init: 'koto-init' },
-        annotations: { 'org.opencontainers.image.title': 'Ubuntu 24.04 Koto Rootfs' },
-        created_at: '2026-10-10 08:00:00',
-      },
-      {
-        id: 'img-alpine-3.20-x86_64',
-        ref: 'ghcr.io/coffeeinit/koto-alpine:3.20',
-        tag: '3.20',
-        offering: 'alpine',
-        architecture: 'x86_64',
-        rootfs_format: 'squashfs',
-        rootfs_size_mib: 48,
-        compressed_size_mib: 19,
-        digest: 'sha256:9c82d1a0b7c6e4f21a3b9e8d012c4f6a7e8b1d3c',
-        channel: 'stable',
-        verified: true,
-        mounted: false,
-        mount_path: null,
-        layers: ['sha256:alpine-minirootfs-3.20', 'sha256:koto-init-musl'],
-        labels: { os: 'alpine', minimal: 'true' },
-        annotations: { 'org.opencontainers.image.title': 'Alpine 3.20 + koto-init' },
-        created_at: '2026-11-01 14:20:00',
-      },
-      {
-        id: 'img-debian-12-x86_64',
-        ref: 'ghcr.io/coffeeinit/koto-debian:12',
-        tag: '12',
-        offering: 'debian',
-        architecture: 'x86_64',
-        rootfs_format: 'ext4',
-        rootfs_size_mib: 320,
-        compressed_size_mib: 118,
-        digest: 'sha256:7f13e2a8c5b4d901a3e2f4b8c7d6e5a4b3c2d1e0',
-        channel: 'candidate',
-        verified: true,
-        mounted: false,
-        mount_path: null,
-        layers: ['sha256:debian-bookworm-slim', 'sha256:koto-init-agent-1.0.0'],
-        labels: { os: 'debian' },
-        annotations: {},
-        created_at: '2026-11-18 10:45:00',
-      },
-    ],
+    images: [],
     kernels: [
       {
         name: 'vmlinux-6.6.58',
@@ -812,10 +766,7 @@ function createV1SeedState(): KotoV1State {
       },
     ],
     network_groups: [{ name: 'web-tier', vms: ['vm-001', 'vm-002'] }],
-    published_ports: [
-      { id: 'port-8080', vm_id: 'vm-001', host_port: 8080, guest_port: 80, protocol: 'tcp', host_ip: '0.0.0.0', active: true },
-      { id: 'port-5432', vm_id: 'vm-002', host_port: 15432, guest_port: 5432, protocol: 'tcp', host_ip: '127.0.0.1', active: true },
-    ],
+    published_ports: [],
     checkpoints: [
       {
         id: 'chk-001',
@@ -876,6 +827,102 @@ function createV1SeedState(): KotoV1State {
   };
 }
 
+// --- Agent-synced images -------------------------------------------------
+// The agent sends top-level images [{name, registry, tag, ref,
+// size_bytes, digest, id, created}] in join, heartbeat, and VM sync.
+// Central stores them per node. A new list replaces that node list;
+// central-created records and other nodes stay untouched.
+export const SEED_IMAGE_IDS = new Set([
+  'img-ubuntu-24.04-x86_64',
+  'img-alpine-3.20-x86_64',
+  'img-debian-12-x86_64',
+]);
+
+// Drop fake seed image rows from persisted state. A synced record with
+// the same id and a node_id is real data and stays.
+export function pruneSeedImages(images: OciImageRecord[]): OciImageRecord[] {
+  return images.filter((img) => !(SEED_IMAGE_IDS.has(img.id) && !img.node_id));
+}
+
+function syncedImageRef(raw: Record<string, unknown>): string {
+  const ref = typeof raw.ref === 'string' ? raw.ref.trim() : '';
+  if (ref) return ref.slice(0, 512);
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!name) return '';
+  const registry = typeof raw.registry === 'string' ? raw.registry.trim().replace(/\/+$/, '') : '';
+  const tag = typeof raw.tag === 'string' && raw.tag.trim() ? raw.tag.trim() : 'latest';
+  const base = registry && !name.startsWith(`${registry}/`) ? `${registry}/${name}` : name;
+  return (base.includes(':') ? base : `${base}:${tag}`).slice(0, 512);
+}
+
+export function replaceNodeSyncedImages(
+  images: OciImageRecord[],
+  host: { id: string; name: string },
+  raw: unknown,
+  now = new Date().toISOString(),
+): OciImageRecord[] | null {
+  if (!Array.isArray(raw)) return null;
+  const byRef = new Map<string, OciImageRecord>();
+  for (const item of raw.slice(0, 2000)) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const ref = syncedImageRef(r);
+    if (!ref) continue;
+    const name =
+      (typeof r.name === 'string' && r.name.trim()) ||
+      ref.split('/').pop()?.split(':')[0] ||
+      ref;
+    const tag =
+      (typeof r.tag === 'string' && r.tag.trim()) || ref.split(':').pop() || 'latest';
+    const sizeBytes = Math.max(0, Math.trunc(Number(r.size_bytes ?? r.size ?? 0) || 0));
+    const sizeMib = sizeBytes
+      ? Math.round(sizeBytes / (1024 * 1024))
+      : Math.max(0, Number(r.rootfs_size_mib ?? 0) || 0);
+    const created =
+      (typeof r.created === 'string' && r.created) ||
+      (typeof r.created_at === 'string' && r.created_at) ||
+      now;
+    const existing = images.find(
+      (img) => img.node_id === host.id && img.ref === ref,
+    );
+    const record: OciImageRecord = {
+      id:
+        existing?.id ??
+        `img-sync-${crypto.createHash('sha256').update(`${host.id}|${ref}`).digest('hex').slice(0, 16)}`,
+      ref,
+      tag: String(tag).slice(0, 128),
+      offering: String(name).split('/').pop()!.slice(0, 128),
+      architecture: String(r.architecture ?? r.arch ?? '').slice(0, 32),
+      rootfs_format: r.rootfs_format === 'squashfs' ? 'squashfs' : 'ext4',
+      rootfs_size_mib: sizeMib,
+      compressed_size_mib: Math.max(0, Number(r.compressed_size_mib ?? 0) || 0),
+      digest: typeof r.digest === 'string' ? r.digest.slice(0, 256) : '',
+      channel: existing?.channel ?? 'stable',
+      verified: existing?.verified ?? false,
+      mounted: existing?.mounted ?? false,
+      mount_path: existing?.mount_path ?? null,
+      layers: Array.isArray(r.layers) ? r.layers.map(String).slice(0, 100) : (existing?.layers ?? []),
+      labels: { ...(existing?.labels ?? {}), source: 'agent-sync' },
+      annotations: existing?.annotations ?? {},
+      created_at: String(created).slice(0, 64),
+      name: String(name).slice(0, 256),
+      registry: typeof r.registry === 'string' ? r.registry.slice(0, 256) : '',
+      size_bytes: sizeBytes,
+      node_id: host.id,
+      node_name: host.name,
+      agent_image_id: typeof r.id === 'string' ? r.id.slice(0, 256) : '',
+      source: 'agent-sync',
+      synced_at: now,
+      created: String(created).slice(0, 64),
+    };
+    byRef.set(ref, record);
+  }
+  const kept = images.filter(
+    (img) => !(img.source === 'agent-sync' && img.node_id === host.id),
+  );
+  return [...byRef.values(), ...kept];
+}
+
 class KotoV1Store {
   state: KotoV1State;
 
@@ -900,6 +947,13 @@ class KotoV1Store {
       parsed.node_metrics ??= {};
       parsed.node_logs ??= {};
       parsed.supervisor ??= defaultSupervisor();
+      if (process.env.KOTO_CENTRAL_SEED !== '1') {
+        const pruned = pruneSeedImages(parsed.images);
+        if (pruned.length !== parsed.images.length) {
+          parsed.images = pruned;
+          stateStore.save(V1_STATE_KEY, parsed);
+        }
+      }
       return parsed;
     }
     const fresh = process.env.KOTO_CENTRAL_SEED === '1' ? createV1SeedState() : createV1EmptyState();

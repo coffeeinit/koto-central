@@ -2,6 +2,11 @@
 import { Tooltip } from 'frappe-ui'
 import { computed } from 'vue'
 import CopyableValue from '@/components/common/CopyableValue.vue'
+import {
+	publishedPorts,
+	realIpv4,
+	realIpv6,
+} from '@/components/servers/detail/vmNetwork'
 import type { ResourceRow } from '@/lib/serverMap'
 import { __ } from '@/lib/translate'
 
@@ -15,6 +20,10 @@ const props = defineProps<ServerAddressProps>()
 const siteHost = computed(() =>
 	props.row.site?.url ? new URL(props.row.site.url).host : null,
 )
+const address = computed(
+	() => realIpv4(props.row.server) ?? realIpv6(props.row.server),
+)
+const ports = computed(() => publishedPorts(props.row.server))
 </script>
 
 <template>
@@ -30,13 +39,17 @@ const siteHost = computed(() =>
 			{{ siteHost }}
 		</a>
 		<CopyableValue
-			v-else-if="row.server?.public_ipv4"
+			v-else-if="address"
 			class="relative"
-			:value="row.server.public_ipv4"
+			:value="address"
 			:label="__('IP address')"
 		/>
-		<span v-else class="truncate text-sm text-ink-gray-4">
-			{{ __('No public IP') }}
+		<span v-else class="truncate text-sm text-ink-gray-4">—</span>
+		<span
+			v-if="ports.length"
+			class="truncate font-mono text-p-xs text-ink-gray-5"
+		>
+			{{ ports.map((port) => port.label).join(', ') }}
 		</span>
 		<Tooltip v-if="row.server?.has_wireguard_access" :text="__('VPN on')">
 			<span

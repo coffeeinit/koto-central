@@ -1,14 +1,8 @@
 import { nextTick } from 'vue'
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { useAuth } from '@/composables/useAuth'
-import { useSession } from '@/composables/useSession'
-import { fetchBillingSetup } from '@/data/billingSetup'
 import { rememberFirstTouch } from '@/lib/attribution'
-import {
-	carriedQuery,
-	productOnboarding,
-	signInDestination,
-} from '@/lib/authRedirect'
+import { signInDestination } from '@/lib/authRedirect'
 import { features } from '@/lib/features'
 import { __ } from '@/lib/translate'
 
@@ -36,15 +30,14 @@ const routes: RouteRecordRaw[] = [
 	{
 		path: '/onboarding/site',
 		name: 'OnboardingSite',
-		component: () => import('@/pages/onboarding/SiteNamePage.vue'),
+		redirect: '/overview',
 	},
 	{
-		// No name in the path: the site's address follows from a machine that does not
-		// exist yet, so the wait asks about the team instead.
 		path: '/onboarding/provisioning',
 		name: 'OnboardingProvisioning',
-		component: () => import('@/pages/onboarding/SiteReadyPage.vue'),
+		redirect: '/overview',
 	},
+	{ path: '/onboarding/:pathMatch(.*)*', redirect: '/overview' },
 	{
 		path: '/github/connect/:attempt?',
 		name: 'ConnectGitHub',
@@ -191,18 +184,15 @@ const routes: RouteRecordRaw[] = [
 					query: to.query,
 				}),
 			},
-			{
-				path: 'llm',
-				redirect: '/nodes',
-			},
-			{
-				path: 'object-storage',
-				redirect: '/volumes',
-			},
-			{
-				path: 'object-storage/:name',
-				redirect: '/volumes',
-			},
+			// Leftover cloud surfaces (billing, addons, affiliate, LLM
+			// inference) have no Central backend. Their page files stay,
+			// but every route redirects to Overview and no nav links here.
+			{ path: 'llm', redirect: '/overview' },
+			{ path: 'llm/:pathMatch(.*)*', redirect: '/overview' },
+			{ path: 'addons', redirect: '/overview' },
+			{ path: 'addons/:pathMatch(.*)*', redirect: '/overview' },
+			{ path: 'object-storage', redirect: '/overview' },
+			{ path: 'object-storage/:pathMatch(.*)*', redirect: '/overview' },
 			{
 				path: 'billing',
 				name: 'Billing',
@@ -223,7 +213,9 @@ const routes: RouteRecordRaw[] = [
 				name: 'BillingPayments',
 				redirect: '/overview',
 			},
+			{ path: 'billing/:pathMatch(.*)*', redirect: '/overview' },
 			{ path: 'affiliate', redirect: '/overview' },
+			{ path: 'affiliate/:pathMatch(.*)*', redirect: '/overview' },
 			{ path: 'settings', redirect: '/cluster-settings' },
 			// Mobile opens each settings tab as its own page — no dialog on a
 			// phone. Desktop reaches the same tabs through the settings dialog,
@@ -254,7 +246,6 @@ const ROUTE_TRANSITIONS: Record<string, string> = {
 	'NewServer>Servers': 'server-create-back',
 	// A finished creation opens its server the same way the list does.
 	'NewServer>Server': 'server-open',
-	'OnboardingSite>OnboardingProvisioning': 'auth-step',
 }
 
 // The list layout of Servers has no map card to morph, so New server slides in as a
@@ -303,15 +294,11 @@ router.beforeResolve((to, from) => {
 router.beforeEach(async (to) => {
 	const { isGuest, ensureSessionHydrated } = useAuth()
 	await ensureSessionHydrated()
-	const productSignup = Boolean(carriedQuery(to.query).product)
 
 	if (to.meta.public) {
 		if (isGuest.value) rememberFirstTouch(to.query)
 		if (isGuest.value || to.meta.allowSignedIn) return true
 		// Logged in but on an auth page, such as browser-Back after verifying: go where sign-in would.
-		const onboarding = productOnboarding(to.query)
-		if (onboarding) return onboarding
-
 		const destination = signInDestination(to.query)
 		if (destination.startsWith('/dashboard/'))
 			return destination.slice('/dashboard'.length)
@@ -336,14 +323,6 @@ router.beforeEach(async (to) => {
 		if (required.some((flag) => !features[flag as keyof typeof features]))
 			return '/nodes'
 	}
-
-	if (to.path.startsWith('/onboarding') && !productSignup) return '/nodes'
-
-	// Warm the billing-profile completeness cache for the active team, non-blocking
-	// (mirrors the legacy guard): money-moving actions gate on it via
-	// useBillingSetup.requireSetup, but navigation stays open. Never redirects.
-	const { activeTeam } = useSession()
-	if (activeTeam.value) void fetchBillingSetup(activeTeam.value)
 
 	return true
 })

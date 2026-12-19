@@ -13,6 +13,8 @@ delete process.env.KOTO_CENTRAL_SEED;
 
 const express = (await import('express')).default;
 const { registerKotoV1Routes } = await import('./kotoV1Routes.ts');
+const { v1Store } = await import('./kotoV1Store.ts');
+const { store } = await import('./store.ts');
 
 const nodeCalls: { path: string; body: Record<string, unknown> }[] = [];
 const nodeServer = Bun.serve({
@@ -115,17 +117,58 @@ describe('command dispatch', () => {
     expect(events.body.events.some((e: any) => e.kind === 'command.acked')).toBe(true);
   });
 
-  test('single mode pins the local node', async () => {
+  test('single mode pins the one real node, no phantom local node', async () => {
+    const nodes = await call('/api/koto/v1/nodes', undefined, 'GET');
+    expect(nodes.body.nodes.some((n: any) => n.name === 'local-node')).toBe(false);
     const mode = await call('/api/koto/v1/cluster/mode', { mode: 'single' }, 'PUT');
     expect(mode.body.mode).toBe('single');
-    expect(mode.body.local_node_id).toBe('node-local');
+    expect(mode.body.local_node_id).toBe(nodeId);
     const scheduled = await call('/api/koto/v1/schedule', {
       region: 'anywhere',
       vcpus: 2,
       memory_megabytes: 4096,
       disk_gigabytes: 40,
     });
-    expect(scheduled.body.node.id).toBe('node-local');
+    expect(scheduled.body.node.id).toBe(nodeId);
     await call('/api/koto/v1/cluster/mode', { mode: 'multi' }, 'PUT');
+    const after = await call('/api/koto/v1/nodes', undefined, 'GET');
+    expect(after.body.nodes.some((n: any) => n.id === 'node-local')).toBe(false);
+  });
+
+  test('startup cleanup deletes never-seen phantom, keeps real node and VM host', async () => {
+    const phantom: any = {
+      id: 'node-local',
+      name: 'local-node',
+      url: 'http://127.0.0.1:8080',
+      ip: '127.0.0.1',
+      port: 8080,
+      region: 'local',
+      labels: { 'koto.io/mode': 'single' },
+      token: 'phantom-token',
+      token_preview: '',
+      mode: 'local',
+      transport: 'direct',
+      status: 'Pending',
+      firecracker_version: '',
+      kernel_version: '',
+      arch: '',
+      kvm_available: false,
+      last_seen_at: null,
+      last_heartbeat_at: null,
+      last_sync_at: null,
+      last_check_error: null,
+    };
+    v1Store.state.linked_hosts.unshift(phantom);
+    // A VM on the phantom keeps it for now.
+    const vm: any = { resource_id: 'phantom-vm', name: 'phantom-vm', node_id: 'node-local' };
+    store.state.servers.push(vm);
+    registerKotoV1Routes(express());
+    expect(v1Store.state.linked_hosts.some((h) => h.id === 'node-local')).toBe(true);
+    // No VM and no heartbeat: startup cleanup deletes it. The real
+    // joined node stays.
+    store.state.servers = store.state.servers.filter((x) => x.resource_id !== 'phantom-vm');
+    registerKotoV1Routes(express());
+    expect(v1Store.state.linked_hosts.some((h) => h.id === 'node-local')).toBe(false);
+    expect(v1Store.state.linked_hosts.some((h) => h.id === nodeId)).toBe(true);
   });
 });

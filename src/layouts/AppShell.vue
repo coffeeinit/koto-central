@@ -22,7 +22,6 @@ import DefaultPasswordBanner from '@/components/navigation/DefaultPasswordBanner
 import ImpersonationBanner from '@/components/navigation/ImpersonationBanner.vue'
 import Sidebar from '@/components/navigation/Sidebar.vue'
 import NotificationsPanel from '@/components/notifications/NotificationsPanel.vue'
-import OnboardingDialog from '@/components/onboarding/OnboardingDialog.vue'
 import SettingsModal from '@/components/settings/SettingsModal.vue'
 import SuspendedTeamNotice from '@/components/team/SuspendedTeamNotice.vue'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
@@ -182,5 +181,4 @@ onUnmounted(() => {
 		v-model:tab="supportDialogTab"
 		:context="supportDialogContext"
 	/>
-	<OnboardingDialog />
 </template>

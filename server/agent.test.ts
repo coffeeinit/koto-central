@@ -42,6 +42,9 @@ const directNode = Bun.serve({
     if (String(body.action).endsWith('.logs')) {
       return Response.json({ ok: true, detail: 'logs ready', logs: 'boot ok\nready' });
     }
+    if (String(body.action).endsWith('.exec')) {
+      return Response.json({ ok: true, detail: 'exec done', stdout: 'Linux\n', stderr: '', exit_code: 0, data: { shell: 'sh' }, logs: 'exec log' });
+    }
     if (String(body.action).endsWith('.console')) {
       return Response.json({ ok: true, detail: 'console ready', console_url: 'http://127.0.0.1/console' });
     }
@@ -140,6 +143,9 @@ describe('agent join', () => {
         name: 'agent-01',
         region: 'mumbai',
         labels: { pool: 'general' },
+        images: [
+          { name: 'join-app', registry: 'ghcr.io/acme', tag: 'v2', ref: 'ghcr.io/acme/join-app:v2', size_bytes: 1024, digest: 'sha256:join', id: 'join-img-1', created: '2026-12-19T00:00:00Z' },
+        ],
         capacity: {
           cpu_cores: 32,
           memory_total_mib: 65536,
@@ -158,6 +164,7 @@ describe('agent join', () => {
     expect(agentToken).toContain('koto_node_');
     expect(joined.body.node.transport).toBe('agent');
     expect(joined.body.node.last_seen_at).toBeTruthy();
+    expect(joined.body.images).toBe(1);
     expect(joined.body.sync.heartbeat_interval_seconds).toBe(10);
     expect(joined.body.sync.vm_sync_full_interval_seconds).toBe(60);
     // Plaintext tokens do not sit in state.
@@ -349,6 +356,12 @@ describe('direct fallback', () => {
     expect(logs.body.command.payload.logs).toContain('boot ok');
     const exec = await call('/api/koto/v1/vms/direct-vm/exec', { command: 'uname -a' });
     expect(exec.body.command.status).toBe('acked');
+    expect(exec.body.command.result.stdout).toBe('Linux\n');
+    expect(exec.body.command.result.exit_code).toBe(0);
+    expect(exec.body.command.result.data).toEqual({ shell: 'sh' });
+    const execStatus = await call(`/api/koto/v1/commands/${exec.body.command.id}`, undefined, 'GET');
+    expect(execStatus.body.phase).toBe('done');
+    expect(execStatus.body.stdout).toBe('Linux\n');
     const rm = await call('/api/koto/v1/vms/direct-vm/rm', { confirm: true });
     expect(rm.body.command.status).toBe('acked');
     const inspect = await call('/api/koto/v1/vms/direct-vm', undefined, 'GET');
@@ -465,5 +478,246 @@ describe('watch and desired state', () => {
         bearer(agentToken),
       );
     }
+  });
+});
+
+describe('agent sync fields, images, and command results', () => {
+  test('sync stores ipv4, ports, published_ports, and node images', async () => {
+    const heartbeat = await call(
+      `/api/koto/v1/nodes/${agentNodeId}/heartbeat`,
+      {
+        images: [
+          {
+            name: 'app',
+            registry: 'ghcr.io/acme',
+            tag: 'v1',
+            ref: 'ghcr.io/acme/app:v1',
+            size_bytes: 268435456,
+            digest: 'sha256:abc123',
+            id: 'agent-img-1',
+            created: '2026-12-19T00:00:00Z',
+          },
+        ],
+      },
+      'POST',
+      bearer(agentToken),
+    );
+    expect(heartbeat.status).toBe(200);
+    expect(heartbeat.body.images).toBe(1);
+
+    const sync = await call(
+      `/api/koto/v1/nodes/${agentNodeId}/vms`,
+      {
+        full: false,
+        vms: [
+          {
+            resource_id: 'sync-fields-vm',
+            title: 'sync-fields-vm',
+            status: 'Running',
+            vcpus: 1,
+            memory_megabytes: 1024,
+            disk_gigabytes: 10,
+            ip: '10.0.0.5',
+            ports: [{ host: 8080, guest: 80, protocol: 'tcp', host_ip: '0.0.0.0' }],
+            published_ports: ['8080->80/tcp'],
+            image: 'ghcr.io/acme/app:v1',
+          },
+        ],
+      },
+      'POST',
+      bearer(agentToken),
+    );
+    expect(sync.status).toBe(200);
+
+    const list = await call('/api/koto/v1/vms', undefined, 'GET');
+    const listed = list.body.vms.find((v: any) => v.resource_id === 'sync-fields-vm');
+    expect(listed.ipv4).toBe('10.0.0.5');
+    expect(listed.public_ipv4).toBe('10.0.0.5');
+    expect(listed.ip).toBe('10.0.0.5');
+    expect(listed.ports).toEqual([
+      { host: 8080, guest: 80, protocol: 'tcp', host_port: 8080, guest_port: 80, host_ip: '0.0.0.0' },
+    ]);
+    expect(listed.published_ports).toEqual(['8080->80/tcp']);
+    expect(listed.image_ref).toBe('ghcr.io/acme/app:v1');
+
+    const detail = await call('/api/koto/v1/vms/sync-fields-vm', undefined, 'GET');
+    expect(detail.body.vm.ipv4).toBe('10.0.0.5');
+    expect(detail.body.vm.ports[0].guest).toBe(80);
+    const details = await call('/api/koto/v1/vms/sync-fields-vm/details', undefined, 'GET');
+    expect(details.body.ports[0].host).toBe(8080);
+    expect(details.body.published_ports).toEqual(['8080->80/tcp']);
+
+    const images = await call('/api/koto/v1/images', undefined, 'GET');
+    const img = images.body.images.find((i: any) => i.ref === 'ghcr.io/acme/app:v1');
+    expect(img).toBeTruthy();
+    expect(img.name).toBe('app');
+    expect(img.registry).toBe('ghcr.io/acme');
+    expect(img.size_bytes).toBe(268435456);
+    expect(img.digest).toBe('sha256:abc123');
+    expect(img.node_id).toBe(agentNodeId);
+    expect(img.node_name).toBe('agent-01');
+    expect(img.vm_count).toBe(1);
+    expect(img.instances).toBe(1);
+    expect(img.vm_ids).toEqual(['sync-fields-vm']);
+    // No fake seed image rows.
+    expect(images.body.images.some((i: any) => i.id === 'img-ubuntu-24.04-x86_64')).toBe(false);
+
+    // ipv4 and public_ipv4 keys work too. Published strings alone
+    // derive structured ports.
+    await call(
+      `/api/koto/v1/nodes/${agentNodeId}/vms`,
+      {
+        vms: [
+          {
+            resource_id: 'sync-fields-vm',
+            title: 'sync-fields-vm',
+            status: 'Running',
+            ipv4: '10.0.0.6',
+            published_ports: ['9090->90/udp'],
+            image: 'ghcr.io/acme/app:v1',
+          },
+        ],
+      },
+      'POST',
+      bearer(agentToken),
+    );
+    const again = await call('/api/koto/v1/vms/sync-fields-vm', undefined, 'GET');
+    expect(again.body.vm.ipv4).toBe('10.0.0.6');
+    expect(again.body.vm.ports).toEqual([
+      { host: 9090, guest: 90, protocol: 'udp', host_port: 9090, guest_port: 90 },
+    ]);
+    await call(
+      `/api/koto/v1/nodes/${agentNodeId}/vms`,
+      {
+        vms: [
+          {
+            resource_id: 'sync-fields-vm',
+            title: 'sync-fields-vm',
+            status: 'Running',
+            public_ipv4: '10.0.0.7',
+            image: 'ghcr.io/acme/app:v1',
+          },
+        ],
+      },
+      'POST',
+      bearer(agentToken),
+    );
+    const third = await call('/api/koto/v1/vms/sync-fields-vm', undefined, 'GET');
+    expect(third.body.vm.public_ipv4).toBe('10.0.0.7');
+    // Absent ports in a partial sync keep stored ports.
+    expect(third.body.vm.published_ports).toEqual(['9090->90/udp']);
+
+    // An empty images list clears this node synced images.
+    await call(
+      `/api/koto/v1/nodes/${agentNodeId}/heartbeat`,
+      { images: [] },
+      'POST',
+      bearer(agentToken),
+    );
+    const cleared = await call('/api/koto/v1/images', undefined, 'GET');
+    expect(cleared.body.images.some((i: any) => i.ref === 'ghcr.io/acme/app:v1')).toBe(false);
+  });
+
+  test('vm.create forwards ports/env/command/jailer; result keeps all fields', async () => {
+    const created = await call('/api/koto/v1/commands', {
+      action: 'vm.create',
+      target_id: 'sync-cmd-vm',
+      ports: [{ host: 8081, guest: 81, protocol: 'tcp' }],
+      env: { MODE: 'test' },
+      command: ['/bin/app', '--serve'],
+      jailer: { enabled: true, uid: 1001 },
+      payload: {
+        name: 'sync-cmd-vm',
+        region: 'mumbai',
+        node_id: agentNodeId,
+        image: 'ghcr.io/acme/app:v1',
+        vcpus: 1,
+        memory_megabytes: 1024,
+        disk_gigabytes: 10,
+      },
+    });
+    expect(created.status).toBe(201);
+    const commandId = created.body.command.id as string;
+    expect(created.body.command.payload.ports).toEqual([
+      { host: 8081, guest: 81, protocol: 'tcp', host_port: 8081, guest_port: 81 },
+    ]);
+    expect(created.body.command.payload.published_ports).toEqual(['8081->81/tcp']);
+    expect(created.body.command.payload.env).toEqual({ MODE: 'test' });
+    expect(created.body.command.payload.command).toEqual(['/bin/app', '--serve']);
+    expect(created.body.command.payload.jailer).toEqual({ enabled: true, uid: 1001 });
+    expect(created.body.vm.ports[0].host).toBe(8081);
+
+    const queued = await call(`/api/koto/v1/commands/${commandId}`, undefined, 'GET');
+    expect(queued.body.status).toBe('pending');
+    expect(queued.body.phase).toBe('queued');
+    expect(queued.body.done).toBe(false);
+    expect(queued.body.result).toBeNull();
+
+    const poll = await call('/api/koto/v1/agent/commands?wait=0', undefined, 'GET', bearer(agentToken));
+    const delivered = poll.body.commands.find((c: any) => c.id === commandId);
+    expect(delivered.payload.env).toEqual({ MODE: 'test' });
+    expect(delivered.payload.jailer.uid).toBe(1001);
+
+    const sent = await call(`/api/koto/v1/commands/${commandId}/status`, undefined, 'GET');
+    expect(sent.body.status).toBe('sent');
+    expect(sent.body.phase).toBe('sent');
+
+    const ack = await call(
+      `/api/koto/v1/agent/commands/${commandId}/result`,
+      {
+        ok: true,
+        detail: 'created',
+        stdout: 'boot ok\n',
+        stderr: '',
+        exit_code: 0,
+        data: { ipv4: '10.0.0.9' },
+        logs: 'log line',
+        processes: [{ pid: 1, command: '/bin/app' }],
+        stats: { cpu_percent: 3 },
+        content_base64: 'aGVsbG8=',
+      },
+      'POST',
+      bearer(agentToken),
+    );
+    expect(ack.status).toBe(200);
+    expect(ack.body.command.result.stdout).toBe('boot ok\n');
+    expect(ack.body.command.result.exit_code).toBe(0);
+    expect(ack.body.command.result.data).toEqual({ ipv4: '10.0.0.9' });
+
+    const done = await call(`/api/koto/v1/commands/${commandId}/result`, undefined, 'GET');
+    expect(done.body.status).toBe('acked');
+    expect(done.body.phase).toBe('done');
+    expect(done.body.done).toBe(true);
+    expect(done.body.ok).toBe(true);
+    expect(done.body.stdout).toBe('boot ok\n');
+    expect(done.body.stderr).toBe('');
+    expect(done.body.exit_code).toBe(0);
+    expect(done.body.data).toEqual({ ipv4: '10.0.0.9' });
+    expect(done.body.logs).toBe('log line');
+    expect(done.body.processes).toEqual([{ pid: 1, command: '/bin/app' }]);
+    expect(done.body.stats).toEqual({ cpu_percent: 3 });
+    expect(done.body.content_base64).toBe('aGVsbG8=');
+    expect(done.body.result.stdout).toBe('boot ok\n');
+
+    // Failed result: stderr and exit_code survive, phase is failed.
+    const stop = await call('/api/koto/v1/vms/sync-cmd-vm/stop', {});
+    const stopId = stop.body.command.id as string;
+    await call('/api/koto/v1/agent/commands?wait=0', undefined, 'GET', bearer(agentToken));
+    await call(
+      `/api/koto/v1/agent/commands/${stopId}/result`,
+      { ok: false, stdout: '', stderr: 'guest stuck', exit_code: 3, logs: 'tail' },
+      'POST',
+      bearer(agentToken),
+    );
+    const failed = await call(`/api/koto/v1/commands/${stopId}`, undefined, 'GET');
+    expect(failed.body.status).toBe('failed');
+    expect(failed.body.phase).toBe('failed');
+    expect(failed.body.done).toBe(true);
+    expect(failed.body.stderr).toBe('guest stuck');
+    expect(failed.body.exit_code).toBe(3);
+    expect(failed.body.detail).toContain('guest stuck');
+
+    const missing = await call('/api/koto/v1/commands/cmd-nope', undefined, 'GET');
+    expect(missing.status).toBe(404);
   });
 });

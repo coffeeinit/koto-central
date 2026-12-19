@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import {
 	Alert,
-	Badge,
 	Button,
 	Dialog,
 	ScrollArea,
@@ -13,63 +12,31 @@ import {
 	TextInput,
 } from 'frappe-ui'
 import { computed, onMounted, ref } from 'vue'
-import { kotoApi } from '@/api/kotoV1'
+import { kotoApi, type NodeSummary } from '@/api/kotoV1'
 import EmptyState from '@/components/common/EmptyState.vue'
 import { errorToast, successToast } from '@/lib/feedback'
 
-interface OciImage {
+// Synced image rows come from node reports. Central does not invent
+// channel, mount, format, or size values for a row.
+interface SyncedImage {
 	id: string
 	ref: string
-	tag: string
-	offering: string
-	architecture: string
-	rootfs_format: 'ext4' | 'squashfs'
-	rootfs_size_mib: number
-	compressed_size_mib: number
-	digest: string
-	channel: 'stable' | 'candidate' | 'deprecated'
-	verified: boolean
-	mounted: boolean
-	mount_path: string | null
-	layers: string[]
-	labels: Record<string, string>
-	created_at: string
-	instances?: number
+	name?: string
+	registry?: string
+	tag?: string
+	size_bytes?: number
+	digest?: string
+	node?: string
+	node_id?: string
+	node_name?: string
 }
 
-interface KernelRow {
-	name: string
-	version: string
-	arch: string
-	path: string
-	default_boot_args: string
-	size_mib: number
-	created_at: string
-}
-
-interface RegistryRow {
-	name: string
-	url: string
-	authenticated: boolean
-	username: string | null
-	is_default: boolean
-	created_at: string
-}
-
-interface BuildRow {
-	id: string
-	ref: string
-	status: string
-	progress: number
-	steps: { name: string; status: string }[]
-	image_id: string | null
-}
-interface ImagesPayload {
-	builds?: BuildRow[]
-	images: OciImage[]
-	kernels: KernelRow[]
-	registries: RegistryRow[]
-	build_cache: { total_mib: number; entries: number; last_pruned: string | null }
+interface CommandResult {
+	id?: string
+	action?: string
+	status?: string
+	detail?: string
+	result?: unknown
 }
 
 const TABS = [
@@ -80,62 +47,106 @@ const TABS = [
 ]
 
 const activeTab = ref('images')
-const data = ref<ImagesPayload | null>(null)
+const images = ref<SyncedImage[]>([])
+const nodes = ref<NodeSummary[]>([])
+const vmImageRefs = ref<string[] | null>(null)
 const loading = ref(true)
 const error = ref('')
-
-// Pull / Build Dialog
-const pullOpen = ref(false)
-const pullMode = ref<'pull' | 'build'>('pull')
-const pullRef = ref('ghcr.io/coffeeinit/koto-node:22')
-const pullFormat = ref<'ext4' | 'squashfs'>('ext4')
-const pullSize = ref('256')
-const pulling = ref(false)
 const searchQuery = ref('')
-const searchResults = ref<OciImage[] | null>(null)
-const builds = ref<BuildRow[]>([])
-const buildEvents = ref<any[]>([])
-const loadOpen = ref(false)
-const loadText = ref('')
-const inspectHistory = ref<any[]>([])
-const inspectManifest = ref<any>(null)
+const busyKey = ref('')
+const lastResult = ref('')
 
-// Inspect Dialog
-const inspectImage = ref<OciImage | null>(null)
-const tagTarget = ref('')
-const labelKey = ref('')
-const labelValue = ref('')
+const pullOpen = ref(false)
+const pullRef = ref('')
+const pullNodeId = ref('')
+const inspectImage = ref<SyncedImage | null>(null)
+const inspectResult = ref('')
 
-// Compare / Diff Dialog (koto image diff)
-const diffOpen = ref(false)
-const diffA = ref('')
-const diffB = ref('')
-const diffResult = ref<Record<string, unknown> | null>(null)
-const diffBusy = ref(false)
+const nodeOptions = computed(() => [
+	{ label: 'Any connected node', value: '' },
+	...nodes.value
+		.filter((n) => n.status === 'Connected' && !n.cordoned)
+		.map((n) => ({ label: `${n.name} (${n.region})`, value: n.id })),
+])
 
-// Add Kernel Dialog
-const kernelOpen = ref(false)
-const kernelName = ref('vmlinux-6.12.8')
-const kernelPath = ref('/var/lib/koto/kernels/vmlinux-6.12.8')
-const kernelArch = ref('x86_64')
-const kernelBootArgs = ref('console=ttyS0 reboot=k panic=1 pci=off init=/koto-init')
-const addingKernel = ref(false)
+const visibleImages = computed(() => {
+	const q = searchQuery.value.trim().toLowerCase()
+	if (!q) return images.value
+	return images.value.filter((img) =>
+		[img.ref, img.name, img.registry, img.tag, img.digest, img.node, img.node_name]
+			.filter(Boolean)
+			.join(' ')
+			.toLowerCase()
+			.includes(q),
+	)
+})
 
-// Add Registry Dialog
-const regOpen = ref(false)
-const regName = ref('')
-const regUrl = ref('')
-const regUsername = ref('')
-const addingReg = ref(false)
+function normalizeRef(ref: string): string {
+	return ref.trim().toLowerCase().replace(/^docker\.io\/(library\/)?/, '')
+}
+
+function vmCount(img: SyncedImage): string {
+	if (vmImageRefs.value === null) return '—'
+	const refs = new Set(
+		[img.ref, img.name && img.tag ? `${img.name}:${img.tag}` : '', img.name || '']
+			.filter(Boolean)
+			.map(normalizeRef),
+	)
+	return String(vmImageRefs.value.filter((ref) => refs.has(normalizeRef(ref))).length)
+}
+
+function formatSize(bytes?: number): string {
+	if (bytes === undefined || bytes === null || !Number.isFinite(bytes)) return '—'
+	if (bytes < 1024) return `${bytes} B`
+	const units = ['KiB', 'MiB', 'GiB', 'TiB']
+	let value = bytes / 1024
+	let unit = units[0]
+	for (let i = 1; i < units.length && value >= 1024; i += 1) {
+		value /= 1024
+		unit = units[i]
+	}
+	return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${unit}`
+}
+
+function nodeLabel(img: SyncedImage): string {
+	return img.node_name || img.node || img.node_id || '—'
+}
 
 async function load() {
 	loading.value = true
 	error.value = ''
 	try {
-		data.value = await kotoApi<ImagesPayload>('/images')
-		builds.value = data.value.builds ?? []
+		const [imageData, nodeData, vmData] = await Promise.all([
+			kotoApi<any>('/images'),
+			kotoApi<{ nodes: NodeSummary[] }>('/nodes').catch(() => ({ nodes: [] })),
+			kotoApi<any>('/vms?limit=500').catch(() => null),
+		])
+		const rows = Array.isArray(imageData) ? imageData : imageData.images
+		images.value = (Array.isArray(rows) ? rows : [])
+			.filter((img: any) => img && (img.ref || img.name))
+			.map((img: any) => ({
+				id: String(img.id || img.digest || img.ref || img.name),
+				ref: String(img.ref || (img.tag ? `${img.name}:${img.tag}` : img.name)),
+				name: img.name ? String(img.name) : undefined,
+				registry: img.registry ? String(img.registry) : undefined,
+				tag: img.tag ? String(img.tag) : undefined,
+				size_bytes:
+					typeof img.size_bytes === 'number' ? img.size_bytes : undefined,
+				digest: img.digest ? String(img.digest) : undefined,
+				node: img.node ? String(img.node) : undefined,
+				node_id: img.node_id ? String(img.node_id) : undefined,
+				node_name: img.node_name ? String(img.node_name) : undefined,
+			}))
+		nodes.value = nodeData.nodes ?? []
+		const connected = nodes.value.filter((n) => n.status === 'Connected')
+		if (!pullNodeId.value && connected.length === 1) pullNodeId.value = connected[0].id
+		vmImageRefs.value = vmData
+			? (vmData.vms ?? [])
+					.map((vm: any) => String(vm.image || vm.image_title || vm.image_offering || ''))
+					.filter(Boolean)
+			: null
 	} catch (e) {
-		error.value = e instanceof Error ? e.message : 'Failed to load images and kernels'
+		error.value = e instanceof Error ? e.message : 'Failed to load synced images'
 	} finally {
 		loading.value = false
 	}
@@ -143,247 +154,100 @@ async function load() {
 
 onMounted(load)
 
-async function pollBuild(buildId: string) {
-	let since = 0
-	buildEvents.value = []
-	for (let i = 0; i < 40; i += 1) {
-		const res = await kotoApi<any>(`/images/builds/${encodeURIComponent(buildId)}/events?since=${since}&wait=5`)
-		buildEvents.value = [...buildEvents.value, ...(res.events ?? [])]
-		since = res.next_since ?? since
-		const row = builds.value.find((b) => b.id === buildId)
-		if (row) { row.status = res.status; row.progress = res.progress; row.steps = res.steps }
-		if (res.status === 'succeeded' || res.status === 'failed') break
-	}
-	await load()
+// Image verbs go through the node command queue. The queue response is
+// the result: a queued or acked command, or a visible error. Central
+// does not mark a row changed before a node reports new state.
+async function dispatchImageCommand(
+	action: 'image.inspect' | 'image.pull' | 'image.push' | 'image.delete',
+	targetId: string,
+	payload: Record<string, unknown>,
+): Promise<CommandResult> {
+	const data = await kotoApi<any>('/commands', {
+		method: 'POST',
+		body: { action, target_id: targetId, payload },
+	})
+	const command: CommandResult = data.command ?? data
+	const status = command.status || 'queued'
+	const detail = command.detail ? `: ${command.detail}` : ''
+	lastResult.value = `${action} ${status}${command.id ? ` (${command.id})` : ''}${detail}`
+	if (status === 'failed') throw new Error(lastResult.value)
+	successToast(lastResult.value)
+	return command
 }
-async function runSearch() {
+
+async function openInspect(img: SyncedImage) {
+	inspectImage.value = img
+	inspectResult.value = ''
+	busyKey.value = `inspect:${img.id}`
 	try {
-		const res = await kotoApi<{ images: OciImage[] }>(`/images/search?q=${encodeURIComponent(searchQuery.value.trim())}`)
-		searchResults.value = res.images
+		const command = await dispatchImageCommand(
+			'image.inspect',
+			img.node_id || img.node || img.id,
+			{ image_id: img.id, ref: img.ref, digest: img.digest, node_id: img.node_id || img.node },
+		)
+		inspectResult.value = JSON.stringify(command.result ?? command, null, 2)
 	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Search failed')
+		inspectResult.value = e instanceof Error ? e.message : 'Inspect failed'
+		errorToast(inspectResult.value)
+	} finally {
+		busyKey.value = ''
 	}
 }
-async function submitLoad() {
+
+async function pushImage(img: SyncedImage) {
+	busyKey.value = `push:${img.id}`
 	try {
-		const text = loadText.value.trim()
-		const body = text.startsWith('{') ? { bundle: JSON.parse(text) } : { content_base64: text }
-		await kotoApi('/images/load', { method: 'POST', body })
-		loadOpen.value = false
-		loadText.value = ''
+		await dispatchImageCommand('image.push', img.node_id || img.node || img.id, {
+			image_id: img.id,
+			ref: img.ref,
+			digest: img.digest,
+			node_id: img.node_id || img.node,
+		})
+	} catch (e) {
+		errorToast(e instanceof Error ? e.message : 'Push failed')
+	} finally {
+		busyKey.value = ''
+	}
+}
+
+async function deleteImage(img: SyncedImage) {
+	busyKey.value = `delete:${img.id}`
+	try {
+		await dispatchImageCommand('image.delete', img.node_id || img.node || img.id, {
+			image_id: img.id,
+			ref: img.ref,
+			digest: img.digest,
+			node_id: img.node_id || img.node,
+		})
 		await load()
-		successToast('Image loaded')
 	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Load failed')
+		errorToast(e instanceof Error ? e.message : 'Delete failed')
+	} finally {
+		busyKey.value = ''
 	}
 }
+
 async function submitPull() {
-	pulling.value = true
+	const ref = pullRef.value.trim()
+	if (!ref) {
+		errorToast('Image reference is required')
+		return
+	}
+	busyKey.value = 'pull'
 	try {
-		if (pullMode.value === 'build') {
-			const res = await kotoApi<any>('/images/build', {
-				method: 'POST',
-				body: { ref: pullRef.value.trim(), rootfs_format: pullFormat.value, size_mib: Number(pullSize.value || 256) },
-			})
-			pullOpen.value = false
-			builds.value = [res.build, ...builds.value]
-			successToast('Build started')
-			void pollBuild(res.build_id)
-			return
-		}
-		await kotoApi('/images/pull', {
-			method: 'POST',
-			body: {
-				ref: pullRef.value.trim(),
-				rootfs_format: pullFormat.value,
-				size_mib: Number(pullSize.value || 256),
-				action: pullMode.value,
-			},
+		await dispatchImageCommand('image.pull', pullNodeId.value || ref, {
+			ref,
+			node_id: pullNodeId.value || undefined,
 		})
 		pullOpen.value = false
+		pullRef.value = ''
 		await load()
-		successToast('OCI image pulled')
 	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Failed to pull image')
+		errorToast(e instanceof Error ? e.message : 'Pull failed')
 	} finally {
-		pulling.value = false
+		busyKey.value = ''
 	}
 }
-
-async function runImageAction(img: OciImage, body: Record<string, unknown>, message: string) {
-	try {
-		const updated = await kotoApi<OciImage>(`/images/${encodeURIComponent(img.id)}/action`, {
-			method: 'POST',
-			body,
-		})
-		if (inspectImage.value?.id === img.id) inspectImage.value = updated
-		await load()
-		successToast(message)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Action failed')
-	}
-}
-
-async function deleteImage(img: OciImage) {
-	try {
-		await kotoApi(`/images/${encodeURIComponent(img.id)}`, { method: 'DELETE' })
-		if (inspectImage.value?.id === img.id) inspectImage.value = null
-		await load()
-		successToast(`Removed ${img.ref}`)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Failed to delete image')
-	}
-}
-
-async function addKernel() {
-	addingKernel.value = true
-	try {
-		await kotoApi('/kernels', {
-			method: 'POST',
-			body: {
-				name: kernelName.value.trim(),
-				path: kernelPath.value.trim(),
-				arch: kernelArch.value,
-				boot_args: kernelBootArgs.value.trim(),
-			},
-		})
-		kernelOpen.value = false
-		await load()
-		successToast('Kernel registered')
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Failed to add kernel')
-	} finally {
-		addingKernel.value = false
-	}
-}
-
-async function deleteKernel(name: string) {
-	try {
-		await kotoApi(`/kernels/${encodeURIComponent(name)}`, { method: 'DELETE' })
-		await load()
-		successToast(`Removed kernel ${name}`)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Failed to remove kernel')
-	}
-}
-
-async function addRegistry() {
-	addingReg.value = true
-	try {
-		await kotoApi('/registries', {
-			method: 'POST',
-			body: {
-				name: regName.value.trim(),
-				url: regUrl.value.trim(),
-				username: regUsername.value.trim() || undefined,
-			},
-		})
-		regOpen.value = false
-		regName.value = ''
-		regUrl.value = ''
-		regUsername.value = ''
-		await load()
-		successToast('Registry added')
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Failed to add registry')
-	} finally {
-		addingReg.value = false
-	}
-}
-
-async function toggleRegistryAuth(reg: RegistryRow) {
-	try {
-		await kotoApi(`/registries/${encodeURIComponent(reg.name)}/auth`, {
-			method: 'POST',
-			body: reg.authenticated ? { logout: true } : { username: 'koto-operator' },
-		})
-		await load()
-		successToast(reg.authenticated ? `Logged out of ${reg.name}` : `Logged into ${reg.name}`)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Auth update failed')
-	}
-}
-
-async function deleteRegistry(name: string) {
-	try {
-		await kotoApi(`/registries/${encodeURIComponent(name)}`, { method: 'DELETE' })
-		await load()
-		successToast(`Removed registry ${name}`)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Failed to remove registry')
-	}
-}
-
-async function pruneCache() {
-	try {
-		await kotoApi('/build-cache/prune', { method: 'POST' })
-		await load()
-		successToast('Pruned rootfs build cache')
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Failed to prune cache')
-	}
-}
-
-async function openInspect(img: OciImage) {
-	inspectImage.value = img
-	tagTarget.value = img.ref
-	labelKey.value = ''
-	labelValue.value = ''
-	inspectHistory.value = []
-	inspectManifest.value = null
-	try {
-		const [hist, man] = await Promise.all([
-			kotoApi<any>(`/images/${encodeURIComponent(img.id)}/history`),
-			kotoApi<any>(`/images/${encodeURIComponent(img.id)}/manifest`),
-		])
-		inspectHistory.value = hist.history ?? []
-		inspectManifest.value = man.manifest ?? null
-	} catch {
-		// Inspect stays usable with layer data alone.
-	}
-}
-async function saveImage(img: OciImage) {
-	try {
-		const res = await kotoApi<any>(`/images/${encodeURIComponent(img.id)}/save`, { method: 'POST', body: {} })
-		const blob = new Blob([JSON.stringify(res.bundle, null, 2) + '\n'], { type: 'application/json' })
-		const url = URL.createObjectURL(blob)
-		const a = document.createElement('a')
-		a.href = url
-		a.download = res.filename || `${img.id}-bundle.json`
-		a.click()
-		URL.revokeObjectURL(url)
-		successToast(`Saved ${img.ref}`)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Save failed')
-	}
-}
-
-const imageSelectOptions = computed(() =>
-	(data.value?.images || []).map((i) => ({ label: i.ref, value: i.id })),
-)
-
-function openDiffDialog() {
-	const imgs = data.value?.images || []
-	diffA.value = imgs[0]?.id || ''
-	diffB.value = imgs[1]?.id || imgs[0]?.id || ''
-	diffResult.value = null
-	diffOpen.value = true
-}
-
-async function runImageDiff() {
-	if (!diffA.value || !diffB.value) return
-	diffBusy.value = true
-	try {
-		diffResult.value = await kotoApi<Record<string, unknown>>(
-			`/images/diff?a=${encodeURIComponent(diffA.value)}&b=${encodeURIComponent(diffB.value)}`,
-		)
-	} catch (e) {
-		errorToast(e instanceof Error ? e.message : 'Diff failed')
-	} finally {
-		diffBusy.value = false
-	}
-}
-
 </script>
 
 <template>
@@ -391,30 +255,17 @@ async function runImageDiff() {
 		<div class="mx-auto w-full max-w-5xl px-3 pb-10 pt-3 md:px-4 md:pt-4 lg:pt-8">
 			<Teleport defer to="#header-actions">
 				<Button
-					variant="outline"
-					icon-left="lucide-git-compare"
-					label="Diff Images"
-					@click="openDiffDialog"
-				/>
-				<Button
-					variant="outline"
-					icon-left="lucide-hammer"
-					label="Build Rootfs"
-					@click="pullMode = 'build'; pullOpen = true"
-				/>
-				<Button variant="outline" icon-left="lucide-upload" label="Load Image" @click="loadOpen = true" />
-				<Button
 					variant="solid"
 					icon-left="lucide-download"
 					label="Pull OCI Image"
-					@click="pullMode = 'pull'; pullOpen = true"
+					@click="pullOpen = true"
 				/>
 			</Teleport>
 
 			<div class="mb-5 space-y-1">
 				<h1 class="text-xl-semibold text-ink-gray-9">Images & Kernels</h1>
 				<p class="text-p-sm text-ink-gray-6">
-					Manage OCI-to-rootfs images (<span class="font-mono">ext4</span> / <span class="font-mono">squashfs</span>), uncompressed <span class="font-mono">vmlinux</span> kernels, container registries, and build cache.
+					Images synced from nodes. Pull, push, inspect, and delete run as node commands.
 				</p>
 			</div>
 
@@ -430,49 +281,51 @@ async function runImageDiff() {
 				</TabList>
 			</Tabs>
 
-			<div v-if="loading && !data" class="space-y-3">
+			<Alert
+				v-if="lastResult"
+				theme="green"
+				title="Last image command"
+				:description="lastResult"
+				class="mb-4"
+			/>
+
+			<div v-if="loading && !images.length" class="space-y-3">
 				<Skeleton class="h-28 rounded-6" />
 				<Skeleton class="h-28 rounded-6" />
 			</div>
 
 			<Alert
-				v-else-if="error && !data"
+				v-else-if="error"
 				theme="red"
-				title="Could not load images"
+				title="Could not load synced images"
 				:description="error"
 				:primary-action="{ label: 'Retry', onClick: load }"
 			/>
 
-			<template v-else-if="data">
-				<!-- Tab 1: OCI Images -->
+			<template v-else>
 				<div v-if="activeTab === 'images'" class="space-y-4">
-					<div class="flex flex-wrap gap-2">
-						<TextInput v-model="searchQuery" class="min-w-56 flex-1" placeholder="Search images by ref, tag, label, digest" @keydown.enter="runSearch" />
-						<Button size="sm" variant="outline" label="Search" @click="runSearch" />
-						<Button v-if="searchResults" size="sm" variant="ghost" label="Clear" @click="searchResults = null; searchQuery = ''" />
-					</div>
-					<p v-if="searchResults" class="text-p-xs text-ink-gray-6">{{ searchResults.length }} search results</p>
-					<div v-if="builds.length" class="space-y-2 rounded-5 border border-outline-gray-1 p-4">
-						<p class="text-base-medium text-ink-gray-8">Image builds</p>
-						<div v-for="b in builds.slice(0, 5)" :key="b.id" class="space-y-1">
-							<div class="flex flex-wrap justify-between gap-2 text-p-xs text-ink-gray-6">
-								<span class="font-mono">{{ b.ref }}</span><span>{{ b.status }} · {{ b.progress }}%</span>
-							</div>
-							<div class="h-1.5 overflow-hidden rounded-full bg-surface-gray-3">
-								<div class="h-full rounded-full bg-ink-gray-7" :style="{ width: b.progress + '%' }" />
-							</div>
-							<p class="font-mono text-xs text-ink-gray-5">{{ b.steps.map((x) => x.name + ':' + x.status).join(' · ') }}</p>
-						</div>
-						<pre v-if="buildEvents.length" class="max-h-32 overflow-auto rounded-4 bg-surface-gray-1 p-2 font-mono text-xs">{{ buildEvents.map((e) => e.seq + ' ' + e.step + ' ' + e.message).join('\n') }}</pre>
-					</div>
+					<TextInput
+						v-model="searchQuery"
+						placeholder="Search synced images by ref, registry, tag, digest, or node"
+					/>
 					<EmptyState
-						v-if="!(searchResults ?? data.images).length"
+						v-if="!visibleImages.length"
 						icon="lucide-layers"
-						title="No rootfs images available"
-						description="Pull an OCI container image and convert it to ext4 or squashfs."
+						:title="images.length ? 'No synced images match the search' : 'No synced images'"
+						:description="
+							images.length
+								? 'Clear the search to see every synced image.'
+								: 'No node has reported an image yet. Pull an image to a node, then wait for its next sync.'
+						"
 					>
 						<template #action>
-							<Button variant="solid" label="Pull OCI Image" @click="pullMode = 'pull'; pullOpen = true" />
+							<Button
+								v-if="!images.length"
+								variant="solid"
+								label="Pull OCI Image"
+								@click="pullOpen = true"
+							/>
+							<Button v-else label="Clear search" @click="searchQuery = ''" />
 						</template>
 					</EmptyState>
 
@@ -480,36 +333,33 @@ async function runImageDiff() {
 						<table class="w-full text-left text-p-sm">
 							<thead class="border-b border-outline-gray-1 bg-surface-gray-1 text-p-xs-medium text-ink-gray-5">
 								<tr>
-									<th class="px-3.5 py-2.5">OCI Reference</th>
-									<th class="px-3.5 py-2.5">Format</th>
-									<th class="px-3.5 py-2.5">Channel</th>
+									<th class="px-3.5 py-2.5">Reference</th>
+									<th class="px-3.5 py-2.5">Registry</th>
+									<th class="px-3.5 py-2.5">Tag</th>
+									<th class="px-3.5 py-2.5">Node</th>
 									<th class="px-3.5 py-2.5">Size</th>
 									<th class="px-3.5 py-2.5">VMs</th>
 									<th class="px-3.5 py-2.5 text-right">Actions</th>
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-outline-gray-1">
-								<tr v-for="img in searchResults ?? data.images" :key="img.id" class="hover:bg-surface-gray-1/40">
+								<tr v-for="img in visibleImages" :key="`${img.node_id || img.node || ''}:${img.id}`" class="hover:bg-surface-gray-1/40">
 									<td class="px-3.5 py-2.5">
 										<div class="font-mono text-xs font-medium text-ink-gray-9">{{ img.ref }}</div>
-										<div class="mt-0.5 flex flex-wrap items-center gap-2 text-p-xs text-ink-gray-5">
-											<span class="font-mono">{{ img.digest.slice(0, 18) }}…</span>
-											<span v-if="img.verified" class="text-ink-green-6">verified</span>
-											<span v-if="img.mounted" class="font-mono text-ink-blue-6">mounted at {{ img.mount_path }}</span>
+										<div v-if="img.name || img.digest" class="mt-0.5 font-mono text-p-xs text-ink-gray-5">
+											<span v-if="img.name">{{ img.name }}</span>
+											<span v-if="img.name && img.digest"> · </span>
+											<span v-if="img.digest">{{ img.digest.slice(0, 24) }}…</span>
 										</div>
 									</td>
-									<td class="px-3.5 py-2.5 font-mono text-xs text-ink-gray-7">{{ img.rootfs_format }}</td>
-									<td class="px-3.5 py-2.5">
-										<Badge
-											:label="img.channel"
-											:theme="img.channel === 'stable' ? 'green' : img.channel === 'candidate' ? 'blue' : 'orange'"
-										/>
+									<td class="px-3.5 py-2.5 font-mono text-xs text-ink-gray-7">{{ img.registry || '—' }}</td>
+									<td class="px-3.5 py-2.5 font-mono text-xs text-ink-gray-7">{{ img.tag || '—' }}</td>
+									<td class="px-3.5 py-2.5 text-xs text-ink-gray-7">{{ nodeLabel(img) }}</td>
+									<td class="px-3.5 py-2.5 font-mono text-xs tabular-nums text-ink-gray-7">
+										{{ formatSize(img.size_bytes) }}
 									</td>
 									<td class="px-3.5 py-2.5 font-mono text-xs tabular-nums text-ink-gray-7">
-										{{ img.rootfs_size_mib }} MiB
-									</td>
-									<td class="px-3.5 py-2.5 font-mono text-xs tabular-nums text-ink-gray-7">
-										{{ img.instances ?? 0 }}
+										{{ vmCount(img) }}
 									</td>
 									<td class="px-3.5 py-2.5">
 										<div class="flex flex-wrap items-center justify-end gap-1">
@@ -517,41 +367,23 @@ async function runImageDiff() {
 												size="sm"
 												variant="ghost"
 												label="Inspect"
+												:loading="busyKey === `inspect:${img.id}`"
 												@click="openInspect(img)"
 											/>
 											<Button
 												size="sm"
-												variant="ghost"
-												:label="img.rootfs_format === 'ext4' ? '-> squashfs' : '-> ext4'"
-												@click="runImageAction(img, { action: 'convert', rootfs_format: img.rootfs_format === 'ext4' ? 'squashfs' : 'ext4' }, 'Rootfs format converted')"
-											/>
-											<Button
-												size="sm"
-												variant="ghost"
-												:label="img.mounted ? 'Unmount' : 'Mount'"
-												@click="runImageAction(img, { action: img.mounted ? 'unmount' : 'mount' }, img.mounted ? 'Image unmounted' : 'Image mounted')"
-											/>
-											<Button size="sm" variant="outline" label="Push" @click="runImageAction(img, { action: 'push' }, 'Image pushed')" />
-						<Button
-												v-if="img.channel !== 'stable'"
-												size="sm"
-												variant="ghost"
-												label="Promote"
-												@click="runImageAction(img, { action: 'promote', channel: 'stable' }, 'Promoted to stable channel')"
-											/>
-											<Button
-												v-else
-												size="sm"
-												variant="ghost"
-												label="Deprecate"
-												@click="runImageAction(img, { action: 'deprecate' }, 'Marked deprecated')"
+												variant="outline"
+												label="Push"
+												:loading="busyKey === `push:${img.id}`"
+												@click="pushImage(img)"
 											/>
 											<Button
 												size="sm"
 												variant="ghost"
 												theme="red"
 												icon="lucide-trash-2"
-												aria-label="Remove image"
+												aria-label="Delete image"
+												:loading="busyKey === `delete:${img.id}`"
 												@click="deleteImage(img)"
 											/>
 										</div>
@@ -562,150 +394,41 @@ async function runImageDiff() {
 					</div>
 				</div>
 
-				<!-- Tab 2: Linux Kernels -->
-				<div v-else-if="activeTab === 'kernels'" class="space-y-4">
-					<div class="flex items-center justify-between">
-						<p class="text-p-sm text-ink-gray-6">Uncompressed ELF vmlinux kernels used for Firecracker direct kernel boot.</p>
-						<Button size="sm" variant="outline" icon-left="lucide-plus" label="Add Kernel" @click="kernelOpen = true" />
-					</div>
-
-					<div class="overflow-x-auto rounded-5 border border-outline-gray-1">
-						<table class="w-full text-left text-p-sm">
-							<thead class="border-b border-outline-gray-1 bg-surface-gray-1 text-p-xs-medium text-ink-gray-5">
-								<tr>
-									<th class="px-3.5 py-2.5">Kernel</th>
-									<th class="px-3.5 py-2.5">Arch</th>
-									<th class="px-3.5 py-2.5">Host Path & Default Boot Args</th>
-									<th class="px-3.5 py-2.5">Size</th>
-									<th class="px-3.5 py-2.5 text-right">Actions</th>
-								</tr>
-							</thead>
-							<tbody class="divide-y divide-outline-gray-1">
-								<tr v-for="k in data.kernels" :key="k.name">
-									<td class="px-3.5 py-2.5 font-mono text-xs font-semibold text-ink-gray-9">{{ k.name }}</td>
-									<td class="px-3.5 py-2.5 font-mono text-xs text-ink-gray-6">{{ k.arch }}</td>
-									<td class="px-3.5 py-2.5">
-										<p class="font-mono text-xs text-ink-gray-8">{{ k.path }}</p>
-										<p class="mt-0.5 truncate font-mono text-xs text-ink-gray-5">{{ k.default_boot_args }}</p>
-									</td>
-									<td class="px-3.5 py-2.5 font-mono text-xs tabular-nums text-ink-gray-7">{{ k.size_mib }} MiB</td>
-									<td class="px-3.5 py-2.5 text-right">
-										<Button
-											size="sm"
-											variant="ghost"
-											theme="red"
-											icon="lucide-trash-2"
-											aria-label="Remove kernel"
-											@click="deleteKernel(k.name)"
-										/>
-									</td>
-								</tr>
-							</tbody>
-						</table>
-					</div>
-				</div>
-
-				<!-- Tab 3: Registries -->
-				<div v-else-if="activeTab === 'registries'" class="space-y-4">
-					<div class="flex items-center justify-between">
-						<p class="text-p-sm text-ink-gray-6">OCI registries configured for koto image pull and authentication.</p>
-						<Button size="sm" variant="outline" icon-left="lucide-plus" label="Add Registry" @click="regOpen = true" />
-					</div>
-
-					<div class="overflow-x-auto rounded-5 border border-outline-gray-1">
-						<table class="w-full text-left text-p-sm">
-							<thead class="border-b border-outline-gray-1 bg-surface-gray-1 text-p-xs-medium text-ink-gray-5">
-								<tr>
-									<th class="px-3.5 py-2.5">Name</th>
-									<th class="px-3.5 py-2.5">Endpoint</th>
-									<th class="px-3.5 py-2.5">Auth Status</th>
-									<th class="px-3.5 py-2.5 text-right">Actions</th>
-								</tr>
-							</thead>
-							<tbody class="divide-y divide-outline-gray-1">
-								<tr v-for="reg in data.registries" :key="reg.name">
-									<td class="px-3.5 py-2.5 font-medium text-ink-gray-9">
-										{{ reg.name }}
-										<span v-if="reg.is_default" class="ml-1.5 text-p-xs text-ink-gray-5">(default)</span>
-									</td>
-									<td class="px-3.5 py-2.5 font-mono text-xs text-ink-gray-7">{{ reg.url }}</td>
-									<td class="px-3.5 py-2.5">
-										<Badge
-											:label="reg.authenticated ? `Authenticated (${reg.username})` : 'Anonymous'"
-											:theme="reg.authenticated ? 'green' : 'gray'"
-										/>
-									</td>
-									<td class="px-3.5 py-2.5">
-										<div class="flex justify-end gap-1">
-											<Button
-												size="sm"
-												variant="outline"
-												:label="reg.authenticated ? 'Logout' : 'Login'"
-												@click="toggleRegistryAuth(reg)"
-											/>
-											<Button
-												size="sm"
-												variant="ghost"
-												theme="red"
-												icon="lucide-trash-2"
-												aria-label="Remove registry"
-												@click="deleteRegistry(reg.name)"
-											/>
-										</div>
-									</td>
-								</tr>
-							</tbody>
-						</table>
-					</div>
-				</div>
-
-				<!-- Tab 4: Build Cache -->
-				<div v-else-if="activeTab === 'cache'" class="rounded-5 border border-outline-gray-1 bg-surface-base p-5">
-					<div class="flex flex-wrap items-center justify-between gap-4">
-						<div class="space-y-1">
-							<h3 class="text-base-semibold text-ink-gray-9">Rootfs Layer & Conversion Cache</h3>
-							<p class="text-p-sm text-ink-gray-6">
-								Currently holding <span class="font-mono">{{ data.build_cache.total_mib }} MiB</span> across <span class="font-mono">{{ data.build_cache.entries }}</span> cached layers.
-								<span v-if="data.build_cache.last_pruned">Last pruned: {{ data.build_cache.last_pruned }}</span>
-							</p>
-						</div>
-						<Button
-							variant="outline"
-							theme="red"
-							icon-left="lucide-trash-2"
-							label="Prune Build Cache"
-							:disabled="data.build_cache.total_mib === 0"
-							@click="pruneCache"
-						/>
-					</div>
-				</div>
+				<EmptyState
+					v-else-if="activeTab === 'kernels'"
+					icon="lucide-cpu"
+					title="No synced kernels"
+					description="No node has reported kernel inventory to Central."
+				/>
+				<EmptyState
+					v-else-if="activeTab === 'registries'"
+					icon="lucide-package"
+					title="No synced registries"
+					description="No node has reported registry configuration to Central."
+				/>
+				<EmptyState
+					v-else
+					icon="lucide-hard-drive"
+					title="No synced build cache"
+					description="No node has reported build cache usage to Central."
+				/>
 			</template>
 		</div>
 
-		<!-- Pull / Build Image Dialog -->
-		<Dialog v-model="pullOpen" :title="pullMode === 'build' ? 'Build & Convert Rootfs' : 'Pull OCI Image'" size="md">
+		<Dialog v-model="pullOpen" title="Pull OCI Image" size="md">
 			<template #default>
 				<div class="space-y-4">
 					<div>
 						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Image reference</label>
 						<TextInput v-model="pullRef" placeholder="ghcr.io/org/app:v1" />
 					</div>
-					<div class="grid gap-3 sm:grid-cols-2">
-						<div>
-							<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Rootfs format</label>
-							<Select
-								v-model="pullFormat"
-								:options="[
-									{ label: 'ext4 (read-write)', value: 'ext4' },
-									{ label: 'squashfs (immutable)', value: 'squashfs' },
-								]"
-							/>
-						</div>
-						<div>
-							<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Rootfs size (MiB)</label>
-							<TextInput v-model="pullSize" placeholder="256" />
-						</div>
+					<div>
+						<label class="mb-1.5 block text-p-sm-medium text-ink-gray-7">Node</label>
+						<Select v-model="pullNodeId" :options="nodeOptions" />
 					</div>
+					<p class="text-p-xs text-ink-gray-5">
+						The pull runs as a node command. The image appears after the node syncs it.
+					</p>
 				</div>
 			</template>
 			<template #actions>
@@ -713,18 +436,18 @@ async function runImageDiff() {
 					<Button label="Cancel" @click="pullOpen = false" />
 					<Button
 						variant="solid"
-						:label="pullMode === 'build' ? 'Build Rootfs' : 'Pull Image'"
-						:loading="pulling"
+						label="Pull Image"
+						:loading="busyKey === 'pull'"
 						@click="submitPull"
 					/>
 				</div>
 			</template>
 		</Dialog>
 
-		<!-- Inspect & Mutate Image Dialog -->
 		<Dialog
 			:model-value="!!inspectImage"
-			:title="inspectImage ? inspectImage.ref : 'Image Details'" size="lg"
+			:title="inspectImage ? inspectImage.ref : 'Image Details'"
+			size="lg"
 			@update:model-value="(v: boolean) => !v && (inspectImage = null)"
 		>
 			<template #default>
@@ -732,202 +455,41 @@ async function runImageDiff() {
 					<div class="grid gap-3 rounded-4 border border-outline-gray-1 bg-surface-gray-1/60 p-3 sm:grid-cols-3">
 						<div>
 							<p class="text-p-xs text-ink-gray-5">ID</p>
-							<p class="font-mono text-xs text-ink-gray-9">{{ inspectImage.id }}</p>
+							<p class="break-all font-mono text-xs text-ink-gray-9">{{ inspectImage.id }}</p>
 						</div>
 						<div>
-							<p class="text-p-xs text-ink-gray-5">Format & Arch</p>
-							<p class="font-mono text-xs text-ink-gray-9">{{ inspectImage.rootfs_format }} · {{ inspectImage.architecture }}</p>
+							<p class="text-p-xs text-ink-gray-5">Node</p>
+							<p class="font-mono text-xs text-ink-gray-9">{{ nodeLabel(inspectImage) }}</p>
 						</div>
 						<div>
-							<p class="text-p-xs text-ink-gray-5">Digest</p>
-							<p class="truncate font-mono text-xs text-ink-gray-9">{{ inspectImage.digest }}</p>
+							<p class="text-p-xs text-ink-gray-5">Size</p>
+							<p class="font-mono text-xs text-ink-gray-9">{{ formatSize(inspectImage.size_bytes) }}</p>
+						</div>
+						<div>
+							<p class="text-p-xs text-ink-gray-5">Registry</p>
+							<p class="break-all font-mono text-xs text-ink-gray-9">{{ inspectImage.registry || '—' }}</p>
+						</div>
+						<div>
+							<p class="text-p-xs text-ink-gray-5">Tag</p>
+							<p class="font-mono text-xs text-ink-gray-9">{{ inspectImage.tag || '—' }}</p>
+						</div>
+						<div>
+							<p class="text-p-xs text-ink-gray-5">VMs</p>
+							<p class="font-mono text-xs text-ink-gray-9">{{ vmCount(inspectImage) }}</p>
 						</div>
 					</div>
-
 					<div>
-						<p class="mb-1.5 text-p-xs-medium text-ink-gray-6">OCI Layers (koto image layers)</p>
-						<ul class="space-y-1 rounded-4 border border-outline-gray-1 p-2.5 font-mono text-xs text-ink-gray-7">
-							<li v-for="layer in inspectImage.layers" :key="layer">{{ layer }}</li>
-						</ul>
+						<p class="text-p-xs text-ink-gray-5">Digest</p>
+						<p class="break-all font-mono text-xs text-ink-gray-9">{{ inspectImage.digest || '—' }}</p>
 					</div>
-
-					<div v-if="inspectHistory.length">
-						<p class="mb-1.5 text-p-xs-medium text-ink-gray-6">History</p>
-						<ul class="space-y-1 rounded-4 border border-outline-gray-1 p-2.5 font-mono text-xs text-ink-gray-7">
-							<li v-for="(h, i) in inspectHistory" :key="i">{{ h.kind }} · {{ h.detail }} · {{ h.created_at }}</li>
-						</ul>
-					</div>
-					<div v-if="inspectManifest">
-						<p class="mb-1.5 text-p-xs-medium text-ink-gray-6">Manifest</p>
-						<pre class="max-h-48 overflow-auto rounded-4 border border-outline-gray-1 bg-surface-gray-1 p-2.5 font-mono text-xs">{{ JSON.stringify(inspectManifest, null, 2) }}</pre>
-					</div>
-					<div class="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
-						<div>
-							<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Retag Image (koto image tag)</label>
-							<TextInput v-model="tagTarget" />
-						</div>
-						<Button
-							size="sm"
-							label="Save Tag"
-							@click="runImageAction(inspectImage, { action: 'tag', target: tagTarget }, 'Image retagged')"
-						/>
-					</div>
-
-					<div class="space-y-2">
-						<p class="text-p-xs-medium text-ink-gray-6">Labels (koto image label)</p>
-						<div class="flex flex-wrap gap-1.5">
-							<div
-								v-for="(val, key) in inspectImage.labels"
-								:key="key"
-								class="inline-flex items-center gap-1.5 rounded-4 border border-outline-gray-2 bg-surface-gray-1 px-2 py-1 font-mono text-xs"
-							>
-								<span>{{ key }}={{ val }}</span>
-								<button
-									type="button"
-									class="text-ink-gray-5 hover:text-ink-red-6"
-									@click="runImageAction(inspectImage, { action: 'unlabel', key }, 'Removed label')"
-								>
-									×
-								</button>
-							</div>
-						</div>
-						<div class="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
-							<TextInput v-model="labelKey" placeholder="key" />
-							<TextInput v-model="labelValue" placeholder="value" />
-							<Button
-								size="sm"
-								label="Set Label"
-								:disabled="!labelKey.trim()"
-								@click="runImageAction(inspectImage, { action: 'label', key: labelKey.trim(), value: labelValue.trim() }, 'Label saved'); labelKey = ''; labelValue = ''"
-							/>
-						</div>
+					<div v-if="inspectResult">
+						<p class="mb-1.5 text-p-xs-medium text-ink-gray-6">Node inspect result</p>
+						<pre class="max-h-64 overflow-auto rounded-4 border border-outline-gray-1 bg-surface-gray-1 p-2.5 font-mono text-xs">{{ inspectResult }}</pre>
 					</div>
 				</div>
 			</template>
 			<template #actions>
-				<div v-if="inspectImage" class="flex justify-between w-full gap-2">
-					<div class="flex gap-2">
-						<Button
-							size="sm"
-							variant="outline"
-							label="Verify Checksum"
-							@click="runImageAction(inspectImage, { action: 'verify' }, 'Digest verified')"
-						/>
-						<Button
-							size="sm"
-							variant="outline"
-							label="Rebuild Rootfs"
-							@click="runImageAction(inspectImage, { action: 'rebuild' }, 'Rootfs rebuilt')"
-						/>
-						<Button
-							size="sm"
-							variant="outline"
-							icon-left="lucide-download"
-							label="Save / Export Bundle"
-							@click="saveImage(inspectImage)"
-						/>
-					</div>
-					<Button label="Close" @click="inspectImage = null" />
-				</div>
-			</template>
-		</Dialog>
-
-		<Dialog v-model="loadOpen" title="Load Image Bundle" size="md">
-			<template #default>
-				<div class="space-y-3">
-					<p class="text-p-sm text-ink-gray-6">Paste a saved bundle JSON, or its base64 form.</p>
-					<TextInput v-model="loadText" placeholder='{"format":"koto-image-bundle/v1",...}' />
-				</div>
-			</template>
-			<template #actions>
-				<div class="flex justify-end gap-2">
-					<Button label="Cancel" @click="loadOpen = false" />
-					<Button variant="solid" label="Load Image" @click="submitLoad" />
-				</div>
-			</template>
-		</Dialog>
-
-		<!-- Compare / Diff Images Dialog -->
-		<Dialog v-model="diffOpen" title="Compare Images (koto image diff)" size="lg">
-			<template #default>
-				<div class="space-y-4">
-					<div class="grid gap-3 sm:grid-cols-2">
-						<div>
-							<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Image A</label>
-							<Select v-model="diffA" :options="imageSelectOptions" />
-						</div>
-						<div>
-							<label class="mb-1 block text-p-xs-medium text-ink-gray-6">Image B</label>
-							<Select v-model="diffB" :options="imageSelectOptions" />
-						</div>
-					</div>
-					<pre
-						v-if="diffResult"
-						class="max-h-72 overflow-auto rounded-4 border border-outline-gray-1 bg-surface-gray-1 p-3 font-mono text-xs text-ink-gray-9"
-					>{{ JSON.stringify(diffResult, null, 2) }}</pre>
-				</div>
-			</template>
-			<template #actions>
-				<div class="flex justify-end gap-2">
-					<Button label="Close" @click="diffOpen = false" />
-					<Button variant="solid" label="Compare" :loading="diffBusy" @click="runImageDiff" />
-				</div>
-			</template>
-		</Dialog>
-
-		<!-- Add Kernel Dialog -->
-		<Dialog v-model="kernelOpen" title="Add Linux Kernel" size="md">
-			<template #default>
-				<div class="space-y-3">
-					<div>
-						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Kernel name</label>
-						<TextInput v-model="kernelName" placeholder="vmlinux-6.12.8" />
-					</div>
-					<div>
-						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Path on host</label>
-						<TextInput v-model="kernelPath" placeholder="/var/lib/koto/kernels/vmlinux-6.12.8" />
-					</div>
-					<div>
-						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Architecture</label>
-						<Select v-model="kernelArch" :options="[{ label: 'x86_64', value: 'x86_64' }, { label: 'aarch64', value: 'aarch64' }]" />
-					</div>
-					<div>
-						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Default boot args</label>
-						<TextInput v-model="kernelBootArgs" />
-					</div>
-				</div>
-			</template>
-			<template #actions>
-				<div class="flex justify-end gap-2">
-					<Button label="Cancel" @click="kernelOpen = false" />
-					<Button variant="solid" label="Add Kernel" :loading="addingKernel" @click="addKernel" />
-				</div>
-			</template>
-		</Dialog>
-
-		<!-- Add Registry Dialog -->
-		<Dialog v-model="regOpen" title="Add Container Registry" size="md">
-			<template #default>
-				<div class="space-y-3">
-					<div>
-						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Registry alias</label>
-						<TextInput v-model="regName" placeholder="private-ecr" />
-					</div>
-					<div>
-						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Registry URL</label>
-						<TextInput v-model="regUrl" placeholder="https://registry.example.com" />
-					</div>
-					<div>
-						<label class="mb-1 block text-p-sm-medium text-ink-gray-7">Username (optional)</label>
-						<TextInput v-model="regUsername" placeholder="robot$koto" />
-					</div>
-				</div>
-			</template>
-			<template #actions>
-				<div class="flex justify-end gap-2">
-					<Button label="Cancel" @click="regOpen = false" />
-					<Button variant="solid" label="Save Registry" :loading="addingReg" @click="addRegistry" />
-				</div>
+				<Button label="Close" @click="inspectImage = null" />
 			</template>
 		</Dialog>
 	</ScrollArea>

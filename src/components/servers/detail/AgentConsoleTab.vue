@@ -5,10 +5,21 @@ import {
 	Button,
 	TextInput,
 } from 'frappe-ui'
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { kotoApi } from '@/api/kotoV1'
 import SettingsSection from '@/components/common/SettingsSection.vue'
 import AccessTab from '@/components/servers/detail/AccessTab.vue'
+import {
+	commandResultText,
+	commandResultValue,
+	commandStatusLabel,
+	commandStatusTheme,
+	dispatchVmCommand,
+	isFailedCommand,
+	isTerminalCommand,
+	pollVmCommand,
+	type VmCommand,
+} from '@/components/servers/detail/vmCommand'
 import { errorToast, successToast } from '@/lib/feedback'
 import type { ServerOverview } from '@/types/servers'
 
@@ -57,9 +68,28 @@ const agentError = ref('')
 
 // Guest Exec / Cp / Top
 const execCmd = ref('uname -a')
-const execOutput = ref('')
+const execCommand = ref<VmCommand | null>(null)
 const execError = ref('')
 const execBusy = ref(false)
+const execTimedOut = ref(false)
+let execToken = 0
+
+const execStdout = computed(
+	() => commandResultText(execCommand.value, ['stdout', 'output']) ?? '',
+)
+const execStderr = computed(
+	() => commandResultText(execCommand.value, ['stderr']) ?? '',
+)
+const execExitCode = computed(() => {
+	const value = commandResultValue(execCommand.value, [
+		'exit_code',
+		'exitCode',
+		'code',
+	])
+	return typeof value === 'number' ? value : null
+})
+const execFinished = computed(() => isTerminalCommand(execCommand.value))
+const execFailed = computed(() => isFailedCommand(execCommand.value))
 
 const cpDirection = ref<'upload' | 'download'>('upload')
 const cpPath = ref('/etc/app/app.env')
@@ -108,22 +138,66 @@ async function agentControl(action: 'install' | 'restart' | 'toggle-disconnect',
 	}
 }
 
+async function settleExec(initial: VmCommand, token: number) {
+	const result = await pollVmCommand(initial, {
+		onUpdate: (next) => {
+			if (token === execToken) execCommand.value = next
+		},
+		isCancelled: () => token !== execToken,
+	})
+	if (token !== execToken) return
+	execCommand.value = result.command
+	execTimedOut.value = result.timedOut
+}
+
+/**
+ * Run the command through the vm.exec command route and poll the command
+ * record until the node returns stdout/stderr/exit_code in its result.
+ */
 async function runExec() {
+	const commandText = execCmd.value.trim()
+	if (!commandText || execBusy.value) return
+	const token = ++execToken
 	execBusy.value = true
 	execError.value = ''
-	execOutput.value = ''
+	execTimedOut.value = false
+	execCommand.value = null
 	try {
-		const res = await kotoApi<{ stdout: string; exit_code: number }>(
-			`/vms/${encodeURIComponent(props.overview.server.resource_id)}/agent`,
-			{ method: 'POST', body: { action: 'exec', command: execCmd.value.trim() } },
+		const resourceId = props.overview.server.resource_id
+		const dispatched = await dispatchVmCommand(
+			`/vms/${encodeURIComponent(resourceId)}/exec`,
+			{ command: commandText },
+			'vm.exec',
+			resourceId,
 		)
-		execOutput.value = res.stdout
+		if (token !== execToken) return
+		execCommand.value = dispatched
+		await settleExec(dispatched, token)
 	} catch (e) {
-		execError.value = e instanceof Error ? e.message : 'Exec failed'
+		if (token === execToken) {
+			execError.value = e instanceof Error ? e.message : 'Exec failed'
+		}
 	} finally {
-		execBusy.value = false
+		if (token === execToken) execBusy.value = false
 	}
 }
+
+/** Keep waiting on the same queued exec command after a poll timeout. */
+async function checkExecAgain() {
+	if (!execCommand.value) return runExec()
+	const token = ++execToken
+	execBusy.value = true
+	execTimedOut.value = false
+	try {
+		await settleExec(execCommand.value, token)
+	} finally {
+		if (token === execToken) execBusy.value = false
+	}
+}
+
+onUnmounted(() => {
+	execToken++
+})
 
 async function runCp() {
 	execError.value = ''
@@ -226,7 +300,7 @@ function addLabel() {
 		<SettingsSection
 			v-if="details"
 			title="Koto Guest Agent (Vsock Exec, Cp & Top)"
-			description="Execute commands, inspect processes, and copy files over vsock via koto-init. Returns an explicit error when the guest agent is disconnected."
+			description="Execute commands with vm.exec, inspect processes, and copy files. Exec output comes from the node command result."
 		>
 			<div class="space-y-4 rounded-5 border border-outline-gray-1 bg-surface-base p-4">
 				<div class="flex flex-wrap items-center justify-between gap-3">
@@ -251,20 +325,79 @@ function addLabel() {
 					</div>
 				</div>
 
-				<Alert v-if="execError" theme="red" title="Guest Agent Unavailable" :description="execError" />
+				<Alert v-if="execError" theme="red" title="Command failed" :description="execError" />
 
-				<!-- koto vm exec -->
+				<!-- vm.exec command -->
 				<div class="space-y-2">
-					<label class="block text-p-xs-medium text-ink-gray-7">Execute command (koto vm exec)</label>
+					<label class="block text-p-xs-medium text-ink-gray-7">Execute command (vm.exec)</label>
 					<div class="flex gap-2">
 						<TextInput v-model="execCmd" class="flex-1 font-mono text-xs" placeholder="uname -a" @keydown.enter="runExec" />
-						<Button size="sm" variant="solid" label="Run Exec" :loading="execBusy" @click="runExec" />
+						<Button size="sm" variant="solid" label="Run Exec" :loading="execBusy" :disabled="!execCmd.trim()" @click="runExec" />
 						<Button size="sm" variant="outline" label="Process Top" @click="runTop" />
 					</div>
-					<pre
-						v-if="execOutput"
-						class="overflow-x-auto rounded-4 border border-outline-gray-1 bg-surface-gray-1 p-3 font-mono text-xs text-ink-gray-9"
-					>{{ execOutput }}</pre>
+
+					<div v-if="execCommand" class="flex flex-wrap items-center gap-2">
+						<Badge
+							variant="subtle"
+							size="sm"
+							:theme="commandStatusTheme(execCommand.status)"
+							:label="commandStatusLabel(execCommand.status)"
+						/>
+						<Badge
+							v-if="execExitCode !== null"
+							variant="subtle"
+							size="sm"
+							:theme="execExitCode === 0 ? 'green' : 'red'"
+							:label="`Exit code ${execExitCode}`"
+						/>
+						<span v-if="!execFinished" class="text-p-sm text-ink-gray-6">
+							Waiting for the node to run the command…
+						</span>
+						<span v-if="execCommand.id" class="font-mono text-p-xs text-ink-gray-5">
+							{{ execCommand.id }}
+						</span>
+						<Button
+							v-if="execTimedOut"
+							size="sm"
+							variant="outline"
+							label="Check again"
+							:loading="execBusy"
+							@click="checkExecAgain"
+						/>
+					</div>
+
+					<Alert
+						v-if="execFailed"
+						theme="red"
+						title="Exec failed"
+						:description="execCommand?.detail || 'The node reported a failure without detail.'"
+					/>
+					<Alert
+						v-else-if="execTimedOut"
+						theme="orange"
+						title="Still waiting for exec output"
+						description="The command has not finished yet. The node may be offline or busy."
+					/>
+
+					<div v-if="execStdout">
+						<p class="mb-1 text-p-xs-medium text-ink-gray-6">stdout</p>
+						<pre
+							class="overflow-x-auto whitespace-pre-wrap rounded-4 border border-outline-gray-1 bg-surface-gray-1 p-3 font-mono text-xs text-ink-gray-9"
+						>{{ execStdout }}</pre>
+					</div>
+					<div v-if="execStderr">
+						<p class="mb-1 text-p-xs-medium text-ink-red-6">stderr</p>
+						<pre
+							class="overflow-x-auto whitespace-pre-wrap rounded-4 border border-outline-red-2 bg-surface-red-1 p-3 font-mono text-xs text-ink-red-8"
+						>{{ execStderr }}</pre>
+					</div>
+					<p
+						v-if="execFinished && !execFailed && !execStdout && !execStderr"
+						class="text-p-sm text-ink-gray-6"
+					>
+						Command finished with no output.
+						<span v-if="execCommand?.detail">{{ execCommand.detail }}</span>
+					</p>
 				</div>
 
 				<!-- koto vm top -->

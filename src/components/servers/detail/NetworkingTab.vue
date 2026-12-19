@@ -9,8 +9,11 @@ import {
 import { computed, onMounted, ref, watch } from 'vue'
 import { kotoApi } from '@/api/kotoV1'
 import SettingsSection from '@/components/common/SettingsSection.vue'
-import AddressesSection from '@/components/servers/detail/AddressesSection.vue'
-import FirewallSection from '@/components/servers/firewall/FirewallSection.vue'
+import {
+	publishedPorts,
+	realIpv4,
+	realIpv6,
+} from '@/components/servers/detail/vmNetwork'
 import { useServerHostnames } from '@/composables/useServerHostnames'
 import type { VirtualMachineRow } from '@/composables/useServers'
 import { errorToast, successToast } from '@/lib/feedback'
@@ -52,6 +55,25 @@ const { hostnames, loading, error } = useServerHostnames(
 
 const ifaces = ref<VmIface[]>([])
 const ports = ref<PublishedPort[]>([])
+const detailsVm = ref<any>(null)
+const loadError = ref('')
+
+/** Real addresses only; a placeholder/documentation address reads as none. */
+const ipv4 = computed(
+	() =>
+		realIpv4(detailsVm.value) ??
+		realIpv4(props.server) ??
+		realIpv4(props.overview.server),
+)
+const ipv6 = computed(
+	() =>
+		realIpv6(detailsVm.value) ??
+		realIpv6(props.server) ??
+		realIpv6(props.overview.server),
+)
+const portViews = computed(() =>
+	publishedPorts(detailsVm.value, props.server, props.overview.server, ports.value),
+)
 const ifaceDialog = ref(false)
 const newIfaceId = ref('eth1')
 const newHostDev = ref('')
@@ -69,13 +91,17 @@ const editTxBw = ref('')
 async function loadFcNet() {
 	try {
 		const res = await kotoApi<{
+			vm: any
 			config: { network_interfaces: VmIface[] }
 			ports: PublishedPort[]
 		}>(`/vms/${encodeURIComponent(props.server.resource_id)}/details`)
-		ifaces.value = res.config.network_interfaces
-		ports.value = res.ports
-	} catch {
-		// ignore secondary load failures
+		detailsVm.value = res.vm ?? null
+		ifaces.value = res.config?.network_interfaces ?? []
+		ports.value = res.ports ?? []
+		loadError.value = ''
+	} catch (e) {
+		loadError.value =
+			e instanceof Error ? e.message : 'Could not load network details'
 	}
 }
 
@@ -97,6 +123,7 @@ async function addIface() {
 		})
 		ifaceDialog.value = false
 		await loadFcNet()
+		emit('changed')
 		successToast('Firecracker network interface attached')
 	} catch (e) {
 		errorToast(e instanceof Error ? e.message : 'Failed to attach interface')
@@ -109,6 +136,7 @@ async function detachIface(id: string, force: boolean) {
 			method: 'DELETE',
 		})
 		await loadFcNet()
+		emit('changed')
 		successToast(force ? `Force hot-unplugged ${id}` : `Detached ${id}`)
 	} catch (e) {
 		errorToast(e instanceof Error ? e.message : 'Failed to detach interface')
@@ -138,6 +166,7 @@ async function saveEditIface(clearRl = false) {
 		)
 		editIface.value = null
 		await loadFcNet()
+		emit('changed')
 		successToast(clearRl ? 'Rate limit cleared' : 'Interface updated')
 	} catch (e) {
 		errorToast(e instanceof Error ? e.message : 'Failed to update interface')
@@ -148,10 +177,28 @@ async function saveEditIface(clearRl = false) {
 <template>
 	<div class="divide-y divide-outline-gray-1">
 		<SettingsSection
+			title="Addresses"
+			description="Addresses Central has on record for this VM."
+		>
+			<p v-if="loadError" class="text-p-sm text-ink-red-6">{{ loadError }}</p>
+			<dl class="space-y-2 text-p-sm">
+				<div class="flex flex-wrap items-baseline gap-x-3">
+					<dt class="w-24 shrink-0 text-ink-gray-6">IPv4</dt>
+					<dd v-if="ipv4" class="font-mono text-ink-gray-9">{{ ipv4 }}</dd>
+					<dd v-else class="text-ink-gray-5">No IPv4 address reported for this VM.</dd>
+				</div>
+				<div v-if="ipv6" class="flex flex-wrap items-baseline gap-x-3">
+					<dt class="w-24 shrink-0 text-ink-gray-6">IPv6</dt>
+					<dd class="font-mono text-ink-gray-9">{{ ipv6 }}</dd>
+				</div>
+			</dl>
+		</SettingsSection>
+
+		<SettingsSection
 			title="Firecracker Network Interfaces (/network-interfaces/{id})"
 			description="TAP interfaces, MAC addresses, MTU, queues, rate limiters, and hot-unplug controls."
 		>
-			<template #actions>
+			<template v-if="canManageNetwork" #actions>
 				<Button size="sm" variant="outline" icon-left="lucide-plus" label="Add Interface" @click="ifaceDialog = true" />
 			</template>
 
@@ -176,7 +223,7 @@ async function saveEditIface(clearRl = false) {
 								<span v-if="ifc.rx_bw || ifc.tx_bw"> · rx={{ ifc.rx_bw || '∞' }} tx={{ ifc.tx_bw || '∞' }}</span>
 							</td>
 							<td class="px-3.5 py-2 text-right">
-								<div class="flex justify-end gap-1">
+								<div v-if="canManageNetwork" class="flex justify-end gap-1">
 									<Button size="sm" variant="ghost" label="Rate Limit / MAC" @click="openEditIface(ifc)" />
 									<Button size="sm" variant="ghost" label="Detach" @click="detachIface(ifc.iface_id, false)" />
 									<Button size="sm" variant="ghost" theme="red" label="Force Unplug" @click="detachIface(ifc.iface_id, true)" />
@@ -196,32 +243,16 @@ async function saveEditIface(clearRl = false) {
 			<template #actions>
 				<Button size="sm" variant="outline" label="Manage Networks & Ports" route="/networks" />
 			</template>
-			<div v-if="ports.length" class="flex flex-wrap gap-2">
+			<div v-if="portViews.length" class="flex flex-wrap gap-2">
 				<Badge
-					v-for="p in ports"
-					:key="p.id"
-					:label="`${p.host_ip}:${p.host_port} -> :${p.guest_port}/${p.protocol}`"
+					v-for="p in portViews"
+					:key="p.key"
+					:label="p.label"
 					:theme="p.active ? 'green' : 'gray'"
 				/>
 			</div>
 			<p v-else class="text-p-sm text-ink-gray-5">No published ports on this VM.</p>
 		</SettingsSection>
-
-		<AddressesSection
-			:server="overview.server"
-			:can-edit="canManageNetwork"
-			@changed="emit('changed')"
-		/>
-
-		<FirewallSection
-			:resource-id="overview.server.resource_id"
-			:region="overview.server.region"
-			:is-enabled="!!overview.server.is_firewall_enabled"
-			:rules="overview.server.firewall_rules"
-			:can-edit="canManageNetwork"
-			:attached="overview.server.firewall_rulesets"
-			@changed="emit('changed')"
-		/>
 
 		<SettingsSection
 			title="Domains"

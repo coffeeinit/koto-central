@@ -76,6 +76,11 @@ export interface ComposeServiceRecord {
   disk_gigabytes: number;
   vm_ids: string[];
   status: 'up' | 'down' | 'partial';
+  ports?: unknown;
+  published_ports?: unknown;
+  env?: unknown;
+  command?: unknown;
+  jailer?: unknown;
 }
 export interface ComposeProjectRecord {
   name: string;
@@ -290,7 +295,7 @@ export function newImageBuild(input: {
     context: (input.context ?? '.').slice(0, 512),
     dockerfile: (input.dockerfile ?? '').slice(0, 4096),
     rootfs_format: input.rootfs_format === 'squashfs' ? 'squashfs' : 'ext4',
-    size_mib: Math.max(16, Number(input.size_mib) || 256),
+    size_mib: Math.max(0, Number(input.size_mib) || 0),
     status: 'queued',
     progress: 0,
     steps: BUILD_STEPS.map((name) => ({ name, status: 'pending', detail: '', ts: null })),
@@ -426,6 +431,11 @@ export function parseComposeServices(body: Record<string, unknown>): ComposeServ
       disk_gigabytes: Math.max(1, Number(raw.disk_gigabytes ?? raw.disk_gb ?? 10) || 10),
       vm_ids: [],
       status: 'down',
+      ...(raw.ports !== undefined ? { ports: raw.ports } : {}),
+      ...(raw.published_ports !== undefined ? { published_ports: raw.published_ports } : {}),
+      ...(raw.env !== undefined ? { env: raw.env } : raw.env_vars !== undefined ? { env: raw.env_vars } : {}),
+      ...(raw.command !== undefined ? { command: raw.command } : {}),
+      ...(raw.jailer !== undefined ? { jailer: raw.jailer } : {}),
     });
   };
   const services = body.services;

@@ -4,15 +4,12 @@ import { useRouter } from 'vue-router'
 import { sidebarSections } from '@/components/navigation/list'
 import { useAppMenu } from '@/composables/useAppMenu'
 import { useCapabilities } from '@/composables/useCapabilities'
-import { useInvoices } from '@/composables/useInvoices'
 import { useServerMapData } from '@/composables/useServerMapData'
 import { useServers } from '@/composables/useServers'
 import { openSettings, useSettingsTabs } from '@/composables/useSettings'
 import { useTeamMembers } from '@/composables/useTeamMembers'
 import { openTeamSwitcher } from '@/composables/useTeamSwitcher'
 import { getServerActions } from '@/lib/capabilities'
-import { billingPeriod } from '@/lib/date'
-import { money } from '@/lib/format'
 import {
 	getServerMenuGroups,
 	type ServerMenuVerb,
@@ -36,7 +33,6 @@ export function useSearchIndex() {
 	const {
 		canCreateServer,
 		canViewServers,
-		canViewBilling,
 		canManageMembers,
 		isMember,
 		canPowerServer,
@@ -51,7 +47,6 @@ export function useSearchIndex() {
 	const { servers, sites } = useServerMapData()
 	const { availableTabs } = useSettingsTabs()
 	const { members } = useTeamMembers()
-	const { invoices } = useInvoices()
 	const { themeOptions } = useAppMenu()
 	const { colorScheme, setColorScheme } = useColorScheme()
 
@@ -61,19 +56,6 @@ export function useSearchIndex() {
 
 		const actions: SearchItem[] = []
 
-		// The invoice you'd actually come here for — the newest one still owing.
-		// list_invoices is newest-first, so the first unsettled row is it.
-		const owing = invoices.value.find(
-			(inv) => !['paid', 'void'].includes(String(inv.status).toLowerCase()),
-		)
-		if (canViewBilling.value && owing) {
-			actions.push({
-				name: 'Current invoice',
-				description: `${billingPeriod(owing.period_start, owing.period_end)} · ${money(owing.total, owing.currency)}`,
-				icon: 'lucide-receipt',
-				route: `/billing/invoices?invoice=${owing.name}`,
-			})
-		}
 		if (canCreateServer.value) {
 			actions.push({
 				name: 'New server',
@@ -197,17 +179,6 @@ export function useSearchIndex() {
 			}
 		}
 
-		if (canViewBilling.value && invoices.value.length) {
-			groups.Invoices = {
-				searchOnly: true,
-				items: invoices.value.map((invoice) => ({
-					name: invoice.name,
-					description: `${billingPeriod(invoice.period_start, invoice.period_end)} · ${money(invoice.total, invoice.currency)}`,
-					icon: 'lucide-receipt',
-					route: `/billing/invoices?invoice=${invoice.name}`,
-				})),
-			}
-		}
 
 		return groups
 	})

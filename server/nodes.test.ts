@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import {
   emptyCapacity,
   nodeStatusFromHeartbeat,
+  isPhantomLocalNode,
   parseLabels,
   pickNode,
+  prunePhantomLocalNodes,
   validateNodeAddress,
   type SchedulableNode,
 } from './nodes.ts';
@@ -104,5 +106,50 @@ describe('node daemon scope', () => {
     expect(isScopeAllowed('sync', 'POST', '/api/koto/v1/nodes')).toBe(false);
     expect(isScopeAllowed('sync', 'POST', '/api/koto/v1/schedule')).toBe(false);
     expect(isScopeAllowed('read', 'POST', '/api/koto/v1/nodes/node-1/heartbeat')).toBe(false);
+  });
+});
+
+describe('phantom local node cleanup', () => {
+  const phantom = {
+    id: 'node-local',
+    name: 'local-node',
+    url: 'http://127.0.0.1:8080',
+    ip: '127.0.0.1',
+    port: 8080,
+    status: 'Pending',
+    last_seen_at: null,
+    last_heartbeat_at: null,
+    last_sync_at: null,
+  };
+  test('never-seen default local node is phantom', () => {
+    expect(isPhantomLocalNode(phantom)).toBe(true);
+    const result = prunePhantomLocalNodes([phantom], []);
+    expect(result.hosts.length).toBe(0);
+    expect(result.removed.length).toBe(1);
+  });
+  test('heartbeat or VMs keep the record', () => {
+    expect(
+      isPhantomLocalNode({ ...phantom, last_heartbeat_at: '2026-12-19T10:00:00Z' }),
+    ).toBe(false);
+    expect(
+      isPhantomLocalNode({ ...phantom, last_seen_at: '2026-12-19T10:00:00Z' }),
+    ).toBe(false);
+    expect(isPhantomLocalNode(phantom, ['node-local'])).toBe(false);
+  });
+  test('real joined nodes stay untouched', () => {
+    const joined = {
+      id: 'node-abc',
+      name: 'agent-01',
+      url: '',
+      ip: '',
+      status: 'Connected',
+      last_seen_at: '2026-12-19T10:00:00Z',
+      last_heartbeat_at: '2026-12-19T10:00:00Z',
+      last_sync_at: null,
+    };
+    const localReal = { ...phantom, name: 'my-local-node' };
+    const result = prunePhantomLocalNodes([phantom, joined, localReal], []);
+    expect(result.hosts.map((h) => h.id)).toEqual(['node-abc', 'node-local']);
+    expect(result.removed.length).toBe(1);
   });
 });

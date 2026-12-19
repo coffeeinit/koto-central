@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { Badge, Button, Dropdown, Tooltip } from 'frappe-ui'
 import { computed } from 'vue'
+import {
+	publishedPorts,
+	realIpv4,
+} from '@/components/servers/detail/vmNetwork'
 import ProviderAvatar from '@/components/servers/ProviderAvatar.vue'
 import ServerStatusBadge from '@/components/servers/ServerStatusBadge.vue'
 import type {
@@ -89,6 +93,8 @@ const facts = computed<Fact[]>(() => {
 	const server = props.server
 	const details = props.details
 	const region = details?.region_details
+	const ipv4 = realIpv4(details) ?? realIpv4(server)
+	const ports = publishedPorts(details, server)
 
 	return [
 		{
@@ -107,10 +113,24 @@ const facts = computed<Fact[]>(() => {
 					title: details.plan_title,
 					vcpus: details.vcpus,
 					memoryMegabytes: details.memory_megabytes,
-					rate: details.plan_rate,
+					// A zero rate is "no price on record", not a $0/mo plan.
+					rate:
+						details.plan_rate && details.plan_rate > 0
+							? details.plan_rate
+							: null,
 					currency: details.plan_currency,
 					billingCycle: details.plan_billing_cycle,
 				}),
+		},
+		{
+			icon: 'lucide-network',
+			label: `IPv4 ${ipv4 ?? '—'}`,
+			help: ipv4 ? undefined : 'No IPv4 address reported for this VM',
+		},
+		{
+			icon: 'lucide-cable',
+			label: `Ports ${ports.length ? ports.map((port) => port.label).join(', ') : '—'}`,
+			help: ports.length ? 'Published host ports' : 'No published ports',
 		},
 		createdFact.value,
 	].filter((fact): fact is Fact => !!fact?.label)

@@ -6,6 +6,11 @@ import { kotoApi, type NodeSummary, type VmSummary } from '@/api/kotoV1'
 import { useCentralWatch } from '@/composables/useCentralWatch'
 import EmptyState from '@/components/common/EmptyState.vue'
 import RowActionsMenu from '@/components/common/RowActionsMenu.vue'
+import {
+	publishedPorts,
+	realIpv4,
+	realIpv6,
+} from '@/components/servers/detail/vmNetwork'
 import type { DropdownOptions } from 'frappe-ui'
 
 const props = defineProps<{ nodeId?: string; embedded?: boolean }>()
@@ -142,6 +147,13 @@ function formatMemory(mib: number) {
 function openVm(vm: VmSummary) {
 	router.push(`/vms/${vm.resource_id}`)
 }
+function vmIp(vm: VmSummary) {
+	return realIpv4(vm) ?? realIpv6(vm) ?? '—'
+}
+function vmPorts(vm: VmSummary) {
+	const ports = publishedPorts(vm)
+	return ports.length ? ports.map((port) => port.label).join(', ') : '—'
+}
 </script>
 
 <template>
@@ -184,7 +196,7 @@ function openVm(vm: VmSummary) {
 				description="No VMs match the current search and filters."
 			/>
 			<div v-else class="overflow-x-auto rounded-6 border border-outline-gray-1">
-				<table class="w-full min-w-[820px] border-collapse">
+				<table class="w-full min-w-[920px] border-collapse">
 					<thead>
 						<tr class="bg-surface-gray-1 text-left text-p-sm text-ink-gray-6">
 							<th class="px-4 py-2.5 font-medium">VM</th>
@@ -193,6 +205,7 @@ function openVm(vm: VmSummary) {
 							<th class="px-4 py-2.5 font-medium">Status</th>
 							<th class="px-4 py-2.5 font-medium">Size</th>
 							<th class="px-4 py-2.5 font-medium">IP</th>
+							<th class="px-4 py-2.5 font-medium">Ports</th>
 							<th class="px-4 py-2.5 font-medium">Image</th>
 							<th class="px-4 py-2.5 font-medium">Actions</th>
 						</tr>
@@ -217,7 +230,10 @@ function openVm(vm: VmSummary) {
 								{{ vm.vcpus }} vCPU · {{ formatMemory(vm.memory_megabytes) }}<template v-if="vm.disk_gigabytes"> · {{ vm.disk_gigabytes }} GiB disk</template>
 							</td>
 							<td class="px-4 py-3 font-mono text-p-xs text-ink-gray-6">
-								{{ vm.public_ipv4 || vm.public_ipv6 || vm.ipv6_address || '—' }}
+								{{ vmIp(vm) }}
+							</td>
+							<td class="px-4 py-3 font-mono text-p-xs text-ink-gray-6">
+								{{ vmPorts(vm) }}
 							</td>
 							<td class="px-4 py-3 text-p-sm text-ink-gray-7">{{ vm.image_title || vm.image_offering }}</td>
 							<td class="px-4 py-3" @click.stop>

@@ -12,7 +12,9 @@ import {
   createDefaultVmConfig,
   generateOpaqueToken,
   maskToken,
+  replaceNodeSyncedImages,
   v1Store,
+  type OciImageRecord,
 } from './kotoV1Store.ts';
 import { PLAN_CATALOG, REGIONS, SERVER_CAPABILITIES, store, TEAM_NAME, type StoredServer } from './store.ts';
 import {
@@ -21,11 +23,15 @@ import {
   parseCapacity,
   parseLabels,
   pickNode,
+  isPhantomLocalNode,
+  prunePhantomLocalNodes,
   validateNodeAddress,
   type NodeCapacity,
 } from './nodes.ts';
 import {
   commandGate,
+  commandIsDone,
+  commandPhase,
   matchesSelector,
   parseProjectQuota,
   quotaError,
@@ -39,6 +45,10 @@ import {
 import {
   agentSeenFresh,
   applyCommandResult,
+  commandResultFromBody,
+  normalizeVmPorts,
+  vmCreateArgs,
+  vmIpv4FromSync,
   CommandWaiters,
   consumeJoinToken,
   createJoinToken,
@@ -189,6 +199,79 @@ export function registerKotoV1Routes(app: Express) {
 
   // Long-poll waiters for the agent command queue, keyed by node id.
   const commandWaiters = new CommandWaiters();
+
+  // Startup cleanup. Old builds auto-created a phantom local-node at
+  // 127.0.0.1:8080. Delete that record when no heartbeat and no VM
+  // exists for it. Real joined nodes stay untouched. No default node
+  // is created at startup or in single mode.
+  {
+    const vmNodeIds = new Set(
+      store.state.servers.map((vm) => vm.node_id).filter((id): id is string => Boolean(id)),
+    );
+    const pruned = prunePhantomLocalNodes(v1Store.state.linked_hosts, vmNodeIds);
+    if (pruned.removed.length) {
+      v1Store.state.linked_hosts = pruned.hosts;
+      v1Store.save();
+    }
+  }
+
+  // Canonical VM sync fields for list and detail responses. ip, ipv4,
+  // and public_ipv4 hold the same value. ports holds structured
+  // [{host, guest, protocol, host_ip?, host_port, guest_port}] and
+  // published_ports holds ["8080->80/tcp"] strings.
+  function vmSyncFields(server: StoredServer) {
+    const ipv4 = server.ipv4 ?? server.public_ipv4 ?? null;
+    const normalized = normalizeVmPorts(server.ports, server.published_ports) ?? {
+      ports: [],
+      published_ports: [],
+    };
+    const imageRef = server.image_ref || server.image_title || '';
+    return {
+      ip: ipv4,
+      ipv4,
+      public_ipv4: ipv4,
+      ports: normalized.ports,
+      published_ports: normalized.published_ports,
+      image_ref: imageRef,
+      image: imageRef,
+    };
+  }
+  function publicVm(server: StoredServer) {
+    return { ...server, ...vmSyncFields(server) };
+  }
+
+  // Image response shape. vm_count counts real VMs on the same node
+  // with an exact image ref match. instances is a compat alias.
+  function publicImage(img: OciImageRecord) {
+    const candidates = new Set(
+      [img.ref, img.name, img.name && img.tag ? `${img.name}:${img.tag}` : '']
+        .filter(Boolean)
+        .map((x) => String(x).toLowerCase()),
+    );
+    const matching = store.state.servers.filter((vm) => {
+      if (img.node_id && vm.node_id !== img.node_id) return false;
+      const refs = [vm.image_ref, vm.image_title, vm.image_offering]
+        .filter(Boolean)
+        .map((x) => String(x).toLowerCase());
+      return refs.some((ref) => candidates.has(ref));
+    });
+    const host = img.node_id
+      ? v1Store.state.linked_hosts.find((h) => h.id === img.node_id)
+      : undefined;
+    return {
+      ...img,
+      name: img.name ?? img.offering,
+      registry: img.registry ?? '',
+      size_bytes: img.size_bytes ?? null,
+      node_id: img.node_id ?? null,
+      node_name: img.node_name ?? host?.name ?? null,
+      source: img.source ?? 'central',
+      synced_at: img.synced_at ?? null,
+      vm_count: matching.length,
+      instances: matching.length,
+      vm_ids: matching.map((vm) => vm.resource_id),
+    };
+  }
 
   function centralUrl(req: Request): string {
     if (v1Store.state.central_url_override) return v1Store.state.central_url_override;
@@ -427,7 +510,6 @@ export function registerKotoV1Routes(app: Express) {
   }
 
   app.get('/api/koto/v1/nodes', (req: Request, res: Response) => {
-    ensureSingleNode();
     const selector = String(req.query.selector ?? '');
     const { nodes: allNodes } = nodeSummaries();
     const nodes = allNodes.filter((n) => matchesSelector(n.labels, selector));
@@ -470,7 +552,7 @@ export function registerKotoV1Routes(app: Express) {
           vcpus: server.vcpus, memory_megabytes: server.memory_megabytes,
           memory_mib: server.memory_megabytes,
           disk_gigabytes: server.disk_gigabytes, disk_gb: server.disk_gigabytes,
-          public_ipv4: server.public_ipv4, ipv4: server.public_ipv4,
+          ...vmSyncFields(server),
           public_ipv6: server.public_ipv6, ipv6: server.public_ipv6,
           ipv6_address: server.ipv6_address,
           image_title: server.image_title, image_offering: server.image_offering,
@@ -658,37 +740,26 @@ export function registerKotoV1Routes(app: Express) {
     res.status(201).json({ node, reachable, ...(providedToken ? {} : { token }) });
   });
 
-  app.post('/api/koto/v1/nodes/:id/heartbeat', (req: Request, res: Response) => {
-    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
-    if (!host) return res.status(404).json({ error: 'Node not found' });
-    if (!requireNodeToken(req, res, host)) return;
-    applyNodeStatus(host, (req.body ?? {}) as Record<string, unknown>);
-    ingestHeartbeatData(host, (req.body ?? {}) as Record<string, unknown>);
-    touchNodeSeen(host);
-    host.last_sync_at = nowStr();
-    v1Store.save();
-    const { nodes } = nodeSummaries();
-    res.json({
-      ok: true,
-      node: nodes.find((n) => n.id === host.id),
-      lease_expires_at: new Date(Date.now() + HEARTBEAT_LEASE_SECONDS * 1000).toISOString(),
-      sync: syncPolicy(),
-      revision: stateStore.revision(),
-    });
-  });
-
-  app.post('/api/koto/v1/nodes/:id/vms', (req: Request, res: Response) => {
-    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
-    if (!host) return res.status(404).json({ error: 'Node not found' });
-    if (!requireNodeToken(req, res, host)) return;
-    const incoming = Array.isArray(req.body?.vms) ? req.body.vms : null;
-    if (!incoming) return res.status(400).json({ error: 'Body must hold a vms list.' });
-    if (incoming.length > 5000) return res.status(400).json({ error: 'VM sync list is too large.' });
+  // Apply one agent VM sync payload. The payload can hold vms and
+  // top-level images. Each VM can hold ip/ipv4/public_ipv4, structured
+  // ports, published_ports strings, and an image ref. Absent fields
+  // keep stored values. Present empty values clear them.
+  function applyVmSync(
+    host: LinkedHost,
+    body: Record<string, unknown>,
+  ): { created: number; updated: number; removed: number; total: number; images: number } {
+    const syncedImages = replaceNodeSyncedImages(v1Store.state.images, host, body.images);
+    if (syncedImages) v1Store.state.images = syncedImages;
+    const imageCount = v1Store.state.images.filter(
+      (img) => img.source === 'agent-sync' && img.node_id === host.id,
+    ).length;
+    const incoming = Array.isArray(body.vms) ? (body.vms as Record<string, unknown>[]) : [];
     const region = host.region || 'unknown';
     const seen = new Set<string>();
     let created = 0;
     let updated = 0;
-    for (const raw of incoming as Record<string, unknown>[]) {
+    for (const raw of incoming) {
+      if (!raw || typeof raw !== 'object') continue;
       const resourceId = String(raw.resource_id ?? raw.id ?? raw.name ?? '').trim().slice(0, 128);
       if (!resourceId) continue;
       seen.add(resourceId);
@@ -696,18 +767,33 @@ export function registerKotoV1Routes(app: Express) {
       const status = (['Running', 'Stopped', 'Paused'].includes(statusRaw)
         ? statusRaw
         : 'Stopped') as StoredServer['status'];
+      const ipv4 = vmIpv4FromSync(raw);
+      const portFields = normalizeVmPorts(raw.ports, raw.published_ports);
+      const imageRef = String(raw.image_ref ?? raw.image ?? raw.image_title ?? '')
+        .trim()
+        .slice(0, 512);
       const fields = {
         title: String(raw.title ?? raw.name ?? resourceId).slice(0, 128),
         name: String(raw.name ?? resourceId).slice(0, 128),
         region: String(raw.region ?? region).slice(0, 64),
         node_id: host.id,
         status,
-        vcpus: Math.max(0, Number(raw.vcpus ?? 0) || 0),
+        vcpus: Math.max(0, Number(raw.vcpus ?? raw.cpus ?? 0) || 0),
         memory_megabytes: Math.max(0, Number(raw.memory_megabytes ?? raw.memory_mib ?? 0) || 0),
         disk_gigabytes: Math.max(0, Number(raw.disk_gigabytes ?? raw.disk_gb ?? 0) || 0),
-        public_ipv4: typeof raw.public_ipv4 === 'string' ? raw.public_ipv4 : typeof raw.ipv4 === 'string' ? raw.ipv4 : null,
-        public_ipv6: typeof raw.public_ipv6 === 'string' ? raw.public_ipv6 : typeof raw.ipv6 === 'string' ? raw.ipv6 : null,
-        image_title: String(raw.image_title ?? raw.image ?? '').slice(0, 128),
+        ...(ipv4 !== undefined
+          ? { public_ipv4: ipv4, ipv4, has_ipv4_internet: (ipv4 ? 1 : 0) as 0 | 1 }
+          : {}),
+        public_ipv6:
+          typeof raw.public_ipv6 === 'string'
+            ? raw.public_ipv6
+            : typeof raw.ipv6 === 'string'
+              ? raw.ipv6
+              : null,
+        ...(portFields ? { ports: portFields.ports, published_ports: portFields.published_ports } : {}),
+        ...(imageRef
+          ? { image_ref: imageRef, image_title: imageRef, image_offering: imageRef }
+          : {}),
         project: String(raw.project ?? 'default').slice(0, 64),
         group_id: String(raw.group_id ?? '').slice(0, 64),
         labels: parseLabels(raw.labels),
@@ -716,8 +802,12 @@ export function registerKotoV1Routes(app: Express) {
           : status === 'Running' ? 'Healthy' : 'Unknown') as StoredServer['health'],
         state_observed_at: nowStr(),
       };
-      const existing = store.state.servers.find((s) => s.resource_id === resourceId);
+      const existing = store.state.servers.find((x) => x.resource_id === resourceId);
       if (existing) {
+        // Keep the stored IPv6 when the sync omits it.
+        if (raw.public_ipv6 === undefined && raw.ipv6 === undefined) {
+          delete (fields as Record<string, unknown>).public_ipv6;
+        }
         Object.assign(existing, fields);
         updated += 1;
       } else {
@@ -733,7 +823,13 @@ export function registerKotoV1Routes(app: Express) {
           plan_billing_cycle: 'Monthly',
           frappe_version: null,
           ipv6_address: fields.public_ipv6,
-          image_offering: fields.image_title,
+          public_ipv4: null,
+          ipv4: null,
+          ports: [],
+          published_ports: [],
+          image_ref: '',
+          image_title: '',
+          image_offering: '',
           image_description: '',
           gateway_url: null,
           creation: nowStr(),
@@ -742,7 +838,7 @@ export function registerKotoV1Routes(app: Express) {
           has_public_ipv6: fields.public_ipv6 ? 1 : 0,
           is_firewall_enabled: 0,
           is_termination_protected: 0,
-          has_ipv4_internet: fields.public_ipv4 ? 1 : 0,
+          has_ipv4_internet: 0,
           has_wireguard_access: 0,
           sleep_after_idle_seconds: 0,
           is_idle_sleep_available: false,
@@ -758,23 +854,57 @@ export function registerKotoV1Routes(app: Express) {
     }
     // A full sync drops VMs that left this node. Partial sync keeps them.
     let removed = 0;
-    if (req.body?.full === true) {
+    if (body.full === true && Array.isArray(body.vms)) {
       const before = store.state.servers.length;
       store.state.servers = store.state.servers.filter(
-        (s) => s.node_id !== host.id || seen.has(s.resource_id),
+        (x) => x.node_id !== host.id || seen.has(x.resource_id),
       );
       removed = before - store.state.servers.length;
     }
+    return { created, updated, removed, total: seen.size, images: imageCount };
+  }
+
+  app.post('/api/koto/v1/nodes/:id/heartbeat', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    if (!requireNodeToken(req, res, host)) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    applyNodeStatus(host, body);
+    ingestHeartbeatData(host, body);
+    // Heartbeat can carry top-level images and a VM list.
+    const syncResult =
+      body.images !== undefined || Array.isArray(body.vms) ? applyVmSync(host, body) : null;
+    touchNodeSeen(host);
+    host.last_sync_at = nowStr();
+    if (syncResult) store.save();
+    v1Store.save();
+    const { nodes } = nodeSummaries();
+    res.json({
+      ok: true,
+      node: nodes.find((n) => n.id === host.id),
+      ...(syncResult ? { sync_result: syncResult, images: syncResult.images } : {}),
+      lease_expires_at: new Date(Date.now() + HEARTBEAT_LEASE_SECONDS * 1000).toISOString(),
+      sync: syncPolicy(),
+      revision: stateStore.revision(),
+    });
+  });
+
+  app.post('/api/koto/v1/nodes/:id/vms', (req: Request, res: Response) => {
+    const host = v1Store.state.linked_hosts.find((h) => h.id === req.params.id);
+    if (!host) return res.status(404).json({ error: 'Node not found' });
+    if (!requireNodeToken(req, res, host)) return;
+    const incoming = Array.isArray(req.body?.vms) ? req.body.vms : null;
+    if (!incoming) return res.status(400).json({ error: 'Body must hold a vms list.' });
+    if (incoming.length > 5000) return res.status(400).json({ error: 'VM sync list is too large.' });
+    const result = applyVmSync(host, (req.body ?? {}) as Record<string, unknown>);
     touchNodeSeen(host);
     host.last_sync_at = nowStr();
     store.save();
     v1Store.save();
     res.json({
       ok: true,
-      created,
-      updated,
-      removed,
-      total: seen.size,
+      node_id: host.id,
+      ...result,
       sync: syncPolicy(),
       revision: stateStore.revision(),
     });
@@ -792,8 +922,11 @@ export function registerKotoV1Routes(app: Express) {
     }
     if (clusterMode() === 'single') {
       const local = ensureSingleNode();
+      if (!local) {
+        return res.status(409).json({ error: 'No node has joined yet. Join a node first.' });
+      }
       const { nodes } = nodeSummaries();
-      const node = nodes.find((n) => n.id === local?.id);
+      const node = nodes.find((n) => n.id === local.id);
       return res.json({ node, region, vcpus, memory_megabytes: memory, disk_gigabytes: disk, mode: 'single' });
     }
     const { nodes } = nodeSummaries();
@@ -937,8 +1070,15 @@ export function registerKotoV1Routes(app: Express) {
       host.capacity = capacity;
     }
     applyNodeStatus(host, (req.body ?? {}) as Record<string, unknown>);
+    // Join can carry top-level images and a first VM list.
+    const joinBody = (req.body ?? {}) as Record<string, unknown>;
+    const joinSync =
+      joinBody.images !== undefined || Array.isArray(joinBody.vms)
+        ? applyVmSync(host, joinBody)
+        : null;
     touchNodeSeen(host);
     host.last_sync_at = nowStr();
+    if (joinSync) store.save();
     consumed.record.used_by_node_id = host.id;
     recordEvent('node.joined', 'node', host.id, `Agent node ${name} joined in ${region}.`);
     v1Store.save();
@@ -947,6 +1087,7 @@ export function registerKotoV1Routes(app: Express) {
       node_id: host.id,
       node_token: nodeToken,
       transport: 'agent',
+      ...(joinSync ? { sync_result: joinSync, images: joinSync.images } : {}),
       sync: syncPolicy(),
       revision: stateStore.revision(),
       node: nodes.find((n) => n.id === host.id),
@@ -1091,42 +1232,26 @@ export function registerKotoV1Routes(app: Express) {
     });
     v1Store.state.events = v1Store.state.events.slice(0, 1000);
   }
-  function ensureSingleNode() {
+  // Single mode pins work to the one real joined node. It never
+  // creates a default local node. With no joined node it returns null
+  // and callers fail with a clear error.
+  function ensureSingleNode(): LinkedHost | null {
     if (clusterMode() !== 'single') return null;
-    let host = v1Store.state.linked_hosts.find((h) => h.id === 'node-local');
-    if (!host) {
-      const token = generateOpaqueToken('koto_ht');
-      host = {
-        id: 'node-local',
-        name: 'local-node',
-        url: process.env.KOTO_LOCAL_NODE_URL || 'http://127.0.0.1:8080',
-        ip: '127.0.0.1',
-        port: 8080,
-        region: process.env.KOTO_LOCAL_REGION || 'local',
-        labels: { 'koto.io/mode': 'single' },
-        capacity: emptyCapacity(),
-        last_heartbeat_at: null,
-        token,
-        token_preview: maskToken(token),
-        mode: 'local',
-        transport: 'direct',
-        link: 'http',
-        last_seen_at: null,
-        status: 'Pending',
-        firecracker_version: '',
-        kernel_version: '',
-        arch: '',
-        kvm_available: false,
-        last_sync_at: null,
-        last_check_error: null,
-      };
-      v1Store.state.linked_hosts.unshift(host);
-      recordEvent('node.joined', 'node', host.id, 'Local node auto-registered in single-node mode.');
-      v1Store.save();
-    }
-    return host;
+    const vmNodeIds = new Set(
+      store.state.servers.map((vm) => vm.node_id).filter((id): id is string => Boolean(id)),
+    );
+    const real = v1Store.state.linked_hosts.filter(
+      (h) => !isPhantomLocalNode(h, vmNodeIds),
+    );
+    return (
+      real.find((h) => h.id === 'node-local') ??
+      real.find((h) => h.mode === 'local') ??
+      (real.length === 1 ? real[0] : undefined) ??
+      real.find((h) => h.status === 'Connected') ??
+      real[0] ??
+      null
+    );
   }
-  ensureSingleNode();
 
   app.get('/api/koto/v1/cluster/mode', (_req: Request, res: Response) => {
     const local = ensureSingleNode();
@@ -1149,8 +1274,17 @@ export function registerKotoV1Routes(app: Express) {
   });
 
   app.get('/api/koto/v1/overview', (_req: Request, res: Response) => {
-    ensureSingleNode();
-    const { nodes, regions } = nodeSummaries();
+    const { nodes } = nodeSummaries();
+    const regions = [...new Set(nodes.map((n) => n.region).filter(Boolean))].map((region) => {
+      const inRegion = nodes.filter((n) => n.region === region);
+      return {
+        region,
+        display_name: inRegion[0]?.region_display_name ?? region,
+        node_count: inRegion.length,
+        vm_count: inRegion.reduce((sum, n) => sum + n.vm_count, 0),
+        running_count: inRegion.reduce((sum, n) => sum + n.running_count, 0),
+      };
+    });
     const capacity = nodes.reduce(
       (acc, n) => ({
         cpu_cores: acc.cpu_cores + (n.capacity?.cpu_cores ?? 0),
@@ -1413,6 +1547,44 @@ export function registerKotoV1Routes(app: Express) {
     res.json({ commands: commands.slice(0, 200), total: commands.length });
   });
 
+  // Poll one command: queued -> sent -> done/failed. Stored status
+  // stays pending/sent/acked/failed; phase gives the display names.
+  // Result fields repeat at the top level for simple UI code.
+  function commandStatus(req: Request, res: Response) {
+    const command = v1Store.state.commands.find((c) => c.id === req.params.id);
+    if (!command) return res.status(404).json({ error: 'Command not found' });
+    const result = command.result ?? null;
+    res.json({
+      command,
+      id: command.id,
+      command_id: command.id,
+      action: command.action,
+      target_id: command.target_id,
+      node_id: command.node_id,
+      status: command.status,
+      phase: commandPhase(command.status),
+      done: commandIsDone(command.status),
+      ok: result ? result.ok : null,
+      detail: command.detail,
+      result,
+      stdout: result?.stdout ?? null,
+      stderr: result?.stderr ?? null,
+      exit_code: result?.exit_code ?? null,
+      data: result?.data ?? null,
+      logs: result?.logs ?? null,
+      processes: result?.processes ?? null,
+      stats: result?.stats ?? null,
+      content_base64: result?.content_base64 ?? null,
+      console_url: result?.console_url ?? null,
+      ts: command.ts,
+      updated_at: command.updated_at,
+      revision: stateStore.revision(),
+    });
+  }
+  app.get('/api/koto/v1/commands/:id', commandStatus);
+  app.get('/api/koto/v1/commands/:id/result', commandStatus);
+  app.get('/api/koto/v1/commands/:id/status', commandStatus);
+
   // Command dispatch. Transport choice per node:
   // - transport=agent and the agent was seen recently: queue the command.
   //   It stays pending until the agent long-polls it (sent), then the
@@ -1448,6 +1620,10 @@ export function registerKotoV1Routes(app: Express) {
     'vm.wait': (id) => `/api/node/vms/${encodeURIComponent(id)}/wait`,
     'vm.inspect': (id) => `/api/node/vms/${encodeURIComponent(id)}/inspect`,
     'image.build': () => '/api/node/images/build',
+    'image.pull': () => '/api/node/images/pull',
+    'image.push': () => '/api/node/images/push',
+    'image.inspect': () => '/api/node/images/inspect',
+    'image.delete': () => '/api/node/images/delete',
     'image.save': () => '/api/node/images/save',
     'image.load': () => '/api/node/images/load',
     'compose.up': () => '/api/node/compose/up',
@@ -1497,23 +1673,24 @@ export function registerKotoV1Routes(app: Express) {
       if (!response.ok) {
         throw new Error(String(body.error ?? `Node returned HTTP ${response.status}`));
       }
+      const resultBody = {
+        ...body,
+        ok: body.ok !== false,
+        detail: body.detail ?? body.message,
+      };
+      command.result = commandResultFromBody(resultBody);
+      command.detail = command.result.detail;
+      if (command.result.console_url) {
+        command.payload = { ...payload, console_url: command.result.console_url };
+      }
+      if (command.result.logs !== undefined) {
+        command.payload = { ...payload, logs: command.result.logs };
+      }
+      if (!command.result.ok) {
+        command.status = 'failed';
+        return false;
+      }
       command.status = 'acked';
-      command.detail = String(body.detail ?? body.message ?? 'Node acked the command.');
-      command.result = { ok: true, detail: command.detail };
-      if (body.console_url) {
-        command.payload = { ...payload, console_url: body.console_url };
-        command.result.console_url = String(body.console_url);
-      }
-      if (body.logs) {
-        command.payload = { ...payload, logs: body.logs };
-        command.result.logs = body.logs;
-      }
-      for (const key of ['processes', 'stats'] as const) {
-        if (body[key] !== undefined) command.result[key] = body[key];
-      }
-      if (typeof body.content_base64 === 'string') {
-        command.result.content_base64 = body.content_base64.slice(0, 1_500_000);
-      }
       touchNodeSeen(host);
       return true;
     } catch (error) {
@@ -1552,6 +1729,8 @@ export function registerKotoV1Routes(app: Express) {
     memory_megabytes: number;
     disk_gigabytes: number;
     image: string;
+    ports?: StoredServer['ports'];
+    published_ports?: string[];
   }): StoredServer {
     let vm = store.state.servers.find(
       (x) => x.resource_id === input.id || x.name === input.id,
@@ -1582,6 +1761,10 @@ export function registerKotoV1Routes(app: Express) {
         disk_gigabytes: input.disk_gigabytes,
         ipv6_address: null,
         public_ipv4: null,
+        ipv4: null,
+        ports: input.ports ?? [],
+        published_ports: input.published_ports ?? [],
+        image_ref: input.image,
         public_ipv6: null,
         image_title: input.image,
         image_offering: input.image,
@@ -1616,9 +1799,12 @@ export function registerKotoV1Routes(app: Express) {
       vm.memory_megabytes = input.memory_megabytes;
       vm.disk_gigabytes = input.disk_gigabytes;
       if (input.image) {
+        vm.image_ref = input.image;
         vm.image_title = input.image;
         vm.image_offering = input.image;
       }
+      if (input.ports !== undefined) vm.ports = input.ports;
+      if (input.published_ports !== undefined) vm.published_ports = input.published_ports;
     }
     vm.state_observed_at = nowStr();
     store.save();
@@ -1811,11 +1997,17 @@ export function registerKotoV1Routes(app: Express) {
       return res.status(400).json({ error: `Unknown action ${action}.` });
     }
     if (action === 'vm.create') {
-      const result = await createVm(targetId, payload);
+      const merged = { ...vmCreateArgs((req.body ?? {}) as Record<string, unknown>), ...payload };
+      const result = await createVm(targetId, merged);
       return res.status(result.status).json(result.body);
     }
     if (action.startsWith('vm.')) {
       const command = await dispatchCommand(action, 'vm', targetId, nodeForVm(targetId), payload);
+      return res.status(command.status === 'failed' ? 502 : 200).json({ command });
+    }
+    if (action.startsWith('image.')) {
+      const nodeId = String(payload.node_id ?? targetId ?? '');
+      const command = await dispatchCommand(action, 'image', targetId, nodeId, payload);
       return res.status(command.status === 'failed' ? 502 : 200).json({ command });
     }
     return res.status(400).json({ error: `Unknown action ${action}.` });
@@ -1873,6 +2065,8 @@ export function registerKotoV1Routes(app: Express) {
     } else if (!nodeId) {
       nodeId = existing?.node_id ?? nodeForVm(vmId);
     }
+    const createArgs = vmCreateArgs(payload);
+    const portFields = normalizeVmPorts(createArgs.ports, createArgs.published_ports);
     const vm = upsertVmRecord({
       id: vmId,
       name: name || vmId,
@@ -1882,11 +2076,15 @@ export function registerKotoV1Routes(app: Express) {
       groupId: String(payload.group_id ?? ''),
       labels: parseLabels(payload.labels),
       ...size,
-      image: String(payload.image ?? '').slice(0, 128),
+      image: String(payload.image_ref ?? payload.image ?? '').slice(0, 512),
+      ...(portFields
+        ? { ports: portFields.ports, published_ports: portFields.published_ports }
+        : {}),
     });
     recordEvent('vm.created', 'vm', vmId, `VM ${vm.title} created in project ${projectName}.`);
     const command = await dispatchCommand('vm.create', 'vm', vmId, nodeId, {
       ...payload,
+      ...createArgs,
       ...size,
       region,
       name: vm.title,
@@ -1894,7 +2092,7 @@ export function registerKotoV1Routes(app: Express) {
     });
     return {
       status: command.status === 'failed' ? 502 : 201,
-      body: { command, node_id: nodeId, vm },
+      body: { command, node_id: nodeId, vm: publicVm(vm) },
     };
   }
 
@@ -1926,7 +2124,8 @@ export function registerKotoV1Routes(app: Express) {
         project: vm.project ?? 'default',
         group_id: vm.group_id ?? '',
         labels: vm.labels ?? {},
-        image: vm.image_title,
+        ...vmSyncFields(vm),
+        image_title: vm.image_title,
         vcpus: vm.vcpus,
         memory_megabytes: vm.memory_megabytes,
         disk_gigabytes: vm.disk_gigabytes,
@@ -1940,7 +2139,7 @@ export function registerKotoV1Routes(app: Express) {
     const { nodes, nodeIdFor } = nodeSummaries();
     const node = nodes.find((n) => n.id === nodeIdFor(vm));
     res.json({
-      vm,
+      vm: publicVm(vm),
       node: node ?? null,
       commands: v1Store.state.commands
         .filter((c) => c.target_id === vm.resource_id)
@@ -2141,13 +2340,10 @@ export function registerKotoV1Routes(app: Express) {
   // 3. Images, Builds, Kernels & Registries
   // =========================================================================
   app.get('/api/koto/v1/images', (_req: Request, res: Response) => {
+    const images = v1Store.state.images.map(publicImage);
     res.json({
-      images: v1Store.state.images.map((img) => ({
-        ...img,
-        instances: store.state.servers.filter((s) =>
-          s.image_title.toLowerCase().includes(img.offering.toLowerCase())
-        ).length,
-      })),
+      images,
+      total: images.length,
       kernels: v1Store.state.kernels,
       registries: v1Store.state.registries,
       build_cache: v1Store.state.build_cache,
@@ -2171,14 +2367,15 @@ export function registerKotoV1Routes(app: Express) {
       offering: slug,
       architecture: 'x86_64',
       rootfs_format: fmt as 'ext4' | 'squashfs',
-      rootfs_size_mib: Number(req.body?.size_mib || 256),
-      compressed_size_mib: 92,
-      digest: `sha256:${Math.random().toString(16).slice(2, 14)}${Math.random().toString(16).slice(2, 14)}`,
-      channel: 'candidate' as const,
-      verified: true,
+      rootfs_size_mib: Math.max(0, Number(req.body?.size_mib ?? 0) || 0),
+      compressed_size_mib: Math.max(0, Number(req.body?.compressed_size_mib ?? 0) || 0),
+      size_bytes: Math.max(0, Math.trunc(Number(req.body?.size_bytes ?? 0) || 0)) || undefined,
+      digest: typeof req.body?.digest === 'string' ? req.body.digest.slice(0, 256) : '',
+      channel: 'stable' as const,
+      verified: false,
       mounted: false,
       mount_path: null,
-      layers: ['sha256:oci-base-layer', 'sha256:koto-rootfs-convert'],
+      layers: [],
       labels: { source: req.body?.action === 'build' ? 'koto-build' : 'oci-pull' },
       annotations: {},
       created_at: nowStr(),
@@ -3113,8 +3310,12 @@ export function registerKotoV1Routes(app: Express) {
       vcpus,
       memory_megabytes: memMib,
       disk_gigabytes: 40,
-      ipv6_address: `fdaa:0:1::${20 + num}`,
-      public_ipv4: `203.0.113.${20 + num}`,
+      ipv6_address: null,
+      public_ipv4: null,
+      ipv4: null,
+      ports: [],
+      published_ports: [],
+      image_ref: String(parsed.image || ''),
       public_ipv6: null,
       image_offering: 'ubuntu',
       image_title: String(parsed.image || 'Ubuntu 24.04 LTS'),
@@ -3127,11 +3328,11 @@ export function registerKotoV1Routes(app: Express) {
       has_public_ipv6: 0,
       is_firewall_enabled: 1,
       is_termination_protected: 0,
-      has_ipv4_internet: 1,
-      has_wireguard_access: 1,
+      has_ipv4_internet: 0,
+      has_wireguard_access: 0,
       sleep_after_idle_seconds: 0,
       is_idle_sleep_available: true,
-      kernel_id: String(parsed.kernel || 'vmlinux-6.6.58'),
+      kernel_id: String(parsed.kernel || ''),
       firewall_rules: {
         inbound: [{ protocol: 'tcp', ports: '22', cidrs: ['0.0.0.0/0', '::/0'] }],
         outbound: [{ protocol: 'any', ports: '', cidrs: ['0.0.0.0/0', '::/0'] }],
@@ -3157,14 +3358,17 @@ export function registerKotoV1Routes(app: Express) {
       return;
     }
     const cfg = v1Store.ensureVmConfig(s.resource_id, s.title, s.vcpus, s.memory_megabytes, s.status);
+    const syncFields = vmSyncFields(s);
     res.json({
-      vm: s,
+      vm: publicVm(s),
       config: cfg,
       kernels: v1Store.state.kernels,
-      images: v1Store.state.images,
+      images: v1Store.state.images.map(publicImage),
       volumes: v1Store.state.volumes,
       presets: v1Store.state.presets,
-      ports: v1Store.state.published_ports.filter((p) => p.vm_id === s.resource_id),
+      ports: syncFields.ports,
+      published_ports: syncFields.published_ports,
+      published_port_records: v1Store.state.published_ports.filter((p) => p.vm_id === s.resource_id),
       snapshots: store.state.snapshots.filter((sn) => sn.server === s.resource_id),
     });
   });
@@ -3223,14 +3427,14 @@ export function registerKotoV1Routes(app: Express) {
         offering: s.image_offering,
         architecture: 'x86_64',
         rootfs_format: 'ext4',
-        rootfs_size_mib: 512,
-        compressed_size_mib: 210,
-        digest: `sha256:commit${Date.now().toString(16)}`,
-        channel: 'candidate',
-        verified: true,
+        rootfs_size_mib: 0,
+        compressed_size_mib: 0,
+        digest: '',
+        channel: 'stable',
+        verified: false,
         mounted: false,
         mount_path: null,
-        layers: ['sha256:committed-rootfs'],
+        layers: [],
         labels: { source_vm: s.resource_id },
         annotations: {},
         created_at: nowStr(),
@@ -4150,14 +4354,14 @@ export function registerKotoV1Routes(app: Express) {
       offering: vm.image_offering || 'custom',
       architecture: 'x86_64',
       rootfs_format: (req.body?.rootfs_format === 'squashfs' ? 'squashfs' : 'ext4') as 'ext4' | 'squashfs',
-      rootfs_size_mib: Math.max(64, vm.disk_gigabytes * 128),
-      compressed_size_mib: Math.max(32, vm.disk_gigabytes * 64),
-      digest: `sha256:commit${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`,
-      channel: 'candidate' as const,
+      rootfs_size_mib: 0,
+      compressed_size_mib: 0,
+      digest: '',
+      channel: 'stable' as const,
       verified: command.status === 'acked',
       mounted: false,
       mount_path: null,
-      layers: ['sha256:committed-rootfs'],
+      layers: [],
       labels: { source_vm: vm.resource_id, ...(req.body?.message ? { message: String(req.body.message).slice(0, 128) } : {}) },
       annotations: {},
       created_at: nowStr(),
@@ -4223,13 +4427,13 @@ export function registerKotoV1Routes(app: Express) {
         architecture: 'x86_64',
         rootfs_format: build.rootfs_format,
         rootfs_size_mib: build.size_mib,
-        compressed_size_mib: Math.max(16, Math.round(build.size_mib / 3)),
-        digest: `sha256:${Math.random().toString(16).slice(2, 14)}${Math.random().toString(16).slice(2, 14)}`,
-        channel: 'candidate',
-        verified: true,
+        compressed_size_mib: 0,
+        digest: '',
+        channel: 'stable',
+        verified: false,
         mounted: false,
         mount_path: null,
-        layers: ['sha256:oci-base-layer', 'sha256:koto-rootfs-convert'],
+        layers: [],
         labels: { source: 'koto-build', build_id: build.id },
         annotations: {},
         created_at: nowStr(),
@@ -4270,7 +4474,7 @@ export function registerKotoV1Routes(app: Express) {
       context: String(req.body?.context ?? '.'),
       dockerfile: String(req.body?.dockerfile ?? ''),
       rootfs_format: String(req.body?.rootfs_format ?? 'ext4'),
-      size_mib: Number(req.body?.size_mib ?? 256),
+      size_mib: Number(req.body?.size_mib ?? 0),
     });
     v1Store.state.image_builds.unshift(build);
     v1Store.state.image_builds = v1Store.state.image_builds.slice(0, 200);
@@ -4339,7 +4543,7 @@ export function registerKotoV1Routes(app: Express) {
   }
   app.get('/api/koto/v1/images/search', (req: Request, res: Response) => {
     const q = String(req.query.q ?? req.query.query ?? '');
-    const images = searchImages(v1Store.state.images, q);
+    const images = searchImages(v1Store.state.images, q).map(publicImage);
     res.json({ q, images, total: images.length });
   });
   app.get('/api/koto/v1/images/:id/history', (req: Request, res: Response) => {
@@ -4394,14 +4598,14 @@ export function registerKotoV1Routes(app: Express) {
       offering: String(source.offering ?? slug),
       architecture: String(source.architecture ?? 'x86_64'),
       rootfs_format: (source.rootfs_format === 'squashfs' ? 'squashfs' : 'ext4') as 'ext4' | 'squashfs',
-      rootfs_size_mib: Math.max(16, Number(source.rootfs_size_mib ?? 256) || 256),
-      compressed_size_mib: Math.max(8, Number(source.compressed_size_mib ?? 92) || 92),
-      digest: String(source.digest ?? `sha256:load${Date.now().toString(16)}`),
-      channel: (['stable', 'candidate', 'deprecated'].includes(String(source.channel)) ? String(source.channel) : 'candidate') as 'stable' | 'candidate' | 'deprecated',
+      rootfs_size_mib: Math.max(0, Number(source.rootfs_size_mib ?? 0) || 0),
+      compressed_size_mib: Math.max(0, Number(source.compressed_size_mib ?? 0) || 0),
+      digest: typeof source.digest === 'string' ? source.digest.slice(0, 256) : '',
+      channel: (['stable', 'candidate', 'deprecated'].includes(String(source.channel)) ? String(source.channel) : 'stable') as 'stable' | 'candidate' | 'deprecated',
       verified: source.verified !== false,
       mounted: false,
       mount_path: null,
-      layers: Array.isArray(source.layers) ? (source.layers as string[]).map(String).slice(0, 100) : ['sha256:loaded-rootfs'],
+      layers: Array.isArray(source.layers) ? (source.layers as string[]).map(String).slice(0, 100) : [],
       labels: { ...((source.labels ?? {}) as Record<string, string>), source: 'koto-load' },
       annotations: ((source.annotations ?? {}) as Record<string, string>),
       created_at: String(source.created_at ?? nowStr()),
@@ -4459,6 +4663,11 @@ export function registerKotoV1Routes(app: Express) {
           disk_gigabytes: svc.disk_gigabytes,
           project: name,
           region: String(req.body?.region ?? ''),
+          ...(svc.ports !== undefined ? { ports: svc.ports } : {}),
+          ...(svc.published_ports !== undefined ? { published_ports: svc.published_ports } : {}),
+          ...(svc.env !== undefined ? { env: svc.env } : {}),
+          ...(svc.command !== undefined ? { command: svc.command } : {}),
+          ...(svc.jailer !== undefined ? { jailer: svc.jailer } : {}),
           labels: { 'koto.io/compose-project': name, 'koto.io/compose-service': svc.name },
         });
         vmIds.push(vmName);

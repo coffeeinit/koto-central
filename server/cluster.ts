@@ -40,7 +40,7 @@ export interface CommandRecord {
   ts: string;
   updated_at: string;
   action: string;
-  target_type: 'vm' | 'node' | 'project' | 'token';
+  target_type: 'vm' | 'node' | 'project' | 'token' | 'image';
   target_id: string;
   node_id: string;
   status: CommandStatus;
@@ -55,6 +55,10 @@ export interface CommandRecord {
     detail: string;
     console_url?: string;
     logs?: unknown;
+    stdout?: string;
+    stderr?: string;
+    exit_code?: number | null;
+    data?: unknown;
     // Node result extras for top/cp/stats/attach style commands.
     processes?: unknown;
     stats?: unknown;
@@ -197,3 +201,16 @@ export function parseProjectQuota(raw: unknown): ProjectRecord['quota'] {
 }
 
 export { parseLabels };
+
+// UI poll phase for a command. Stored status stays pending, sent,
+// acked, or failed. Phase names the same steps for display code:
+// queued (pending) -> sent -> done (acked) or failed.
+export type CommandPhase = 'queued' | 'sent' | 'done' | 'failed';
+export function commandPhase(status: CommandStatus): CommandPhase {
+  if (status === 'pending') return 'queued';
+  if (status === 'acked') return 'done';
+  return status;
+}
+export function commandIsDone(status: CommandStatus): boolean {
+  return status === 'acked' || status === 'failed';
+}

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { Alert, Badge, Button, Skeleton } from 'frappe-ui'
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { kotoApi } from '@/api/kotoV1'
+import MetricsHistoryChart from '@/components/servers/detail/MetricsHistoryChart.vue'
 import { useCentralWatch } from '@/composables/useCentralWatch'
 
 const props = defineProps<{ resourceId: string }>()
@@ -35,21 +36,6 @@ useCentralWatch(load)
 function pct(used: number, total: number) {
 	return total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0
 }
-function points(key: string, scale: (v: number, s: any) => number) {
-	const rows = samples.value.filter((s) => s[key] != null)
-	if (rows.length < 2) return ''
-	return rows
-		.map((s, i) => {
-			const x = (i / (rows.length - 1)) * 560 + 20
-			const y = 110 - Math.min(100, Math.max(0, scale(Number(s[key]), s))) * 0.9
-			return `${x.toFixed(1)},${y.toFixed(1)}`
-		})
-		.join(' ')
-}
-const cpuPoints = computed(() => points('cpu_percent', (v) => v))
-const memPoints = computed(() =>
-	points('memory_used_mib', (v, s) => (s.memory_total_mib ? (v / s.memory_total_mib) * 100 : 0)),
-)
 </script>
 
 <template>
@@ -88,20 +74,10 @@ const memPoints = computed(() =>
 			</div>
 
 			<div class="rounded-6 border border-outline-gray-1 p-4">
-				<p class="text-base-medium text-ink-gray-8">History (CPU % and memory %)</p>
-				<svg v-if="cpuPoints || memPoints" viewBox="0 0 600 130" class="mt-2 w-full" role="img" aria-label="VM metrics history chart">
-					<line x1="20" y1="110" x2="580" y2="110" stroke="currentColor" opacity="0.2" />
-					<line x1="20" y1="20" x2="580" y2="20" stroke="currentColor" opacity="0.1" />
-					<polyline v-if="cpuPoints" :points="cpuPoints" fill="none" stroke="#2563eb" stroke-width="2" />
-					<polyline v-if="memPoints" :points="memPoints" fill="none" stroke="#16a34a" stroke-width="2" />
-				</svg>
-				<p v-else class="mt-2 text-p-sm text-ink-gray-6">
-					No metric samples yet. Node heartbeat vm_metrics data fills this chart.
-				</p>
-				<p class="mt-1 text-p-xs text-ink-gray-5">
-					<span class="text-ink-blue-6">CPU %</span> · <span class="text-ink-green-6">Memory %</span>
-					<span v-if="stats?.sampled_at"> · last sample {{ stats.sampled_at }}</span>
-				</p>
+				<MetricsHistoryChart
+					:samples="samples"
+					empty-text="No metric samples yet. Node heartbeat vm_metrics data fills this chart."
+				/>
 			</div>
 
 			<div v-if="data.node" class="rounded-6 border border-outline-gray-1 p-4">

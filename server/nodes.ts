@@ -190,3 +190,48 @@ export function pickNode(
   });
   return { node: fits[0] };
 }
+
+// Phantom local node. Old builds auto-created a default local-node at
+// 127.0.0.1:8080 in single mode, before any node joined. That record is
+// not a real node. A record counts as phantom only when it matches the
+// default shape, no heartbeat or sighting exists, and no VM sits on it.
+// A real joined node never matches: it has a sighting, or another name,
+// address, or id.
+export interface PhantomCheckHost {
+  id: string;
+  name: string;
+  url?: string;
+  ip?: string;
+  port?: number;
+  status?: string;
+  last_seen_at?: string | null;
+  last_heartbeat_at?: string | null;
+  last_sync_at?: string | null;
+}
+
+export function isPhantomLocalNode(
+  host: PhantomCheckHost,
+  vmNodeIds: ReadonlySet<string> | readonly string[] = [],
+): boolean {
+  if (host.id !== 'node-local' || host.name !== 'local-node') return false;
+  const loopback =
+    host.ip === '127.0.0.1' ||
+    host.url === 'http://127.0.0.1:8080' ||
+    (host.ip === '127.0.0.1' && (host.port === undefined || host.port === 8080));
+  if (!loopback) return false;
+  if (host.port !== undefined && host.port !== 8080) return false;
+  if (host.last_seen_at || host.last_heartbeat_at) return false;
+  const ids = vmNodeIds instanceof Set ? vmNodeIds : new Set(vmNodeIds);
+  if (ids.has(host.id)) return false;
+  return true;
+}
+
+export function prunePhantomLocalNodes<T extends PhantomCheckHost>(
+  hosts: T[],
+  vmNodeIds: ReadonlySet<string> | readonly string[] = [],
+): { hosts: T[]; removed: T[] } {
+  const removed = hosts.filter((h) => isPhantomLocalNode(h, vmNodeIds));
+  if (!removed.length) return { hosts, removed };
+  const drop = new Set<T>(removed);
+  return { hosts: hosts.filter((h) => !drop.has(h)), removed };
+}

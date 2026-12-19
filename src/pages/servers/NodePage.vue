@@ -6,6 +6,7 @@ import { kotoApi, type NodeSummary } from '@/api/kotoV1'
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs'
 import { useCentralWatch } from '@/composables/useCentralWatch'
 import EmptyState from '@/components/common/EmptyState.vue'
+import MetricsHistoryChart from '@/components/servers/detail/MetricsHistoryChart.vue'
 import VmsPage from '@/pages/servers/VmsPage.vue'
 
 // Node detail: one machine, its capacity, VMs, metrics, logs, events.
@@ -105,13 +106,6 @@ const bars = computed(() => {
 		{ label: 'Disk used on node', used: `${n.capacity.disk_used_gib} GiB`, total: `${n.capacity.disk_total_gib} GiB`, pct: percent(n.capacity.disk_used_gib, n.capacity.disk_total_gib) },
 	]
 })
-function points(key: string, scale: (v: number, s: any) => number) {
-	const rows = samples.value.filter((x) => x[key] != null)
-	if (rows.length < 2) return ''
-	return rows
-		.map((x, i) => `${((i / (rows.length - 1)) * 560 + 20).toFixed(1)},${(110 - Math.min(100, Math.max(0, scale(Number(x[key]), x))) * 0.9).toFixed(1)}`)
-		.join(' ')
-}
 </script>
 
 <template>
@@ -194,28 +188,12 @@ function points(key: string, scale: (v: number, s: any) => number) {
 
 				<VmsPage v-else-if="activeTab === 'vms'" :node-id="node.id" embedded class="mt-2" />
 
-				<div v-else-if="activeTab === 'metrics'" class="mt-6">
-					<svg
-						v-if="points('cpu_percent', (v) => v) || points('memory_used_mib', (v, s) => (s.memory_total_mib ? (v / s.memory_total_mib) * 100 : 0))"
-						viewBox="0 0 600 130"
-						class="w-full"
-						role="img"
-						aria-label="Node metrics history chart"
-					>
-						<line x1="20" y1="110" x2="580" y2="110" stroke="currentColor" opacity="0.2" />
-						<polyline v-if="points('cpu_percent', (v) => v)" :points="points('cpu_percent', (v) => v)" fill="none" stroke="#2563eb" stroke-width="2" />
-						<polyline
-							v-if="points('memory_used_mib', (v, s) => (s.memory_total_mib ? (v / s.memory_total_mib) * 100 : 0))"
-							:points="points('memory_used_mib', (v, s) => (s.memory_total_mib ? (v / s.memory_total_mib) * 100 : 0))"
-							fill="none"
-							stroke="#16a34a"
-							stroke-width="2"
-						/>
-					</svg>
-					<p v-else class="text-p-sm text-ink-gray-6">
-						No metric samples yet. Node heartbeat fills this chart. {{ samples.length }} samples stored.
-					</p>
-					<p class="mt-2 text-p-xs text-ink-gray-5">Blue: CPU percent. Green: RAM used percent.</p>
+				<div v-else-if="activeTab === 'metrics'" class="mt-6 rounded-6 border border-outline-gray-1 p-4">
+					<MetricsHistoryChart
+						:samples="samples"
+						title="Node history (CPU % and RAM %)"
+						empty-text="No metric samples yet. Node heartbeat fills this chart."
+					/>
 				</div>
 
 				<div v-else-if="activeTab === 'logs'" class="mt-6 max-h-[32rem] overflow-y-auto rounded-6 bg-surface-gray-1 p-3 font-mono text-xs">

@@ -11,6 +11,16 @@ export interface FirewallRules {
   outbound: FirewallRule[];
 }
 
+export interface VmPortRecord {
+  host: number;
+  guest: number;
+  protocol: 'tcp' | 'udp';
+  host_ip?: string;
+  // Aliases for older UI code. host/guest stay the canonical names.
+  host_port: number;
+  guest_port: number;
+}
+
 export interface StoredServer {
   name: string;
   resource_id: string;
@@ -36,6 +46,12 @@ export interface StoredServer {
   disk_gigabytes: number;
   ipv6_address: string | null;
   public_ipv4: string | null;
+  // Agent sync fields. ipv4 mirrors public_ipv4; ports holds the
+  // structured form and published_ports the "8080->80/tcp" strings.
+  ipv4?: string | null;
+  ports?: VmPortRecord[];
+  published_ports?: string[];
+  image_ref?: string;
   public_ipv6: string | null;
   image_offering: string;
   image_title: string;
@@ -460,7 +476,7 @@ function createSeedState(): CentralTestState {
         public_key: 'xT7kL9pQ2vB4nM8rW1zC6yH3sF5dJ0gA9eU2iO4mK8Q=',
         address: 'fdac:100::2/128',
         allowed_ips: 'fdaa::/16\nfdac::/16',
-        endpoint: '203.0.113.1:51820',
+        endpoint: '',
         gateway_public_key: 'kotoGatewayPubKeyMumbai001234567890abcdef=',
         creation: '2026-10-15 12:00:00',
         can_delete: true,
@@ -486,7 +502,7 @@ function createSeedState(): CentralTestState {
         memory_megabytes: 4096,
         disk_gigabytes: 40,
         ipv6_address: 'fdaa:0:1::10',
-        public_ipv4: '203.0.113.10',
+        public_ipv4: null,
         public_ipv6: '2001:db8:1::10',
         image_offering: 'ubuntu',
         image_title: 'Ubuntu 24.04 LTS',
@@ -528,7 +544,7 @@ function createSeedState(): CentralTestState {
         memory_megabytes: 16384,
         disk_gigabytes: 120,
         ipv6_address: 'fdaa:0:1::11',
-        public_ipv4: '203.0.113.11',
+        public_ipv4: null,
         public_ipv6: null,
         image_offering: 'debian',
         image_title: 'Debian 12 Bookworm',

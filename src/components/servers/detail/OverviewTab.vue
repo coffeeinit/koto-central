@@ -21,6 +21,7 @@ import type {
 	ServerOverview,
 } from '@/types/servers'
 import ServerMetricChart from './ServerMetricChart.vue'
+import { publishedPorts, realIpv4 } from './vmNetwork'
 
 interface Props {
 	overview: ServerOverview
@@ -37,6 +38,8 @@ const range = defineModel<MetricsRange>('range', { required: true })
 const emit = defineEmits<{ refresh: [] }>()
 
 const server = computed(() => props.overview.server)
+const ipv4 = computed(() => realIpv4(server.value))
+const ports = computed(() => publishedPorts(server.value))
 const monitoring = computed(
 	() => props.metrics ?? { available: false, points: [] },
 )
@@ -158,6 +161,22 @@ const usage = computed(() => {
 </script>
 
 <template>
+	<div class="flex min-h-0 flex-col gap-3 lg:flex-1">
+		<div
+			class="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-1 rounded-6 border border-outline-gray-1 px-4 py-3 text-p-sm"
+		>
+			<span class="text-ink-gray-6">
+				IPv4
+				<span class="ml-1 font-mono text-ink-gray-9">{{ ipv4 ?? '—' }}</span>
+			</span>
+			<span class="text-ink-gray-6">
+				Published ports
+				<span class="ml-1 font-mono text-ink-gray-9">
+					{{ ports.length ? ports.map((port) => port.label).join(', ') : '—' }}
+				</span>
+			</span>
+		</div>
+
 	<EmptyState
 		v-if="rangeError && !metrics"
 		icon="lucide-calendar-x"
@@ -302,6 +321,7 @@ const usage = computed(() => {
 			__('Charts appear while the server runs. The region samples it every 5 minutes.')
 		"
 	/>
+	</div>
 </template>
 
 <style scoped>
